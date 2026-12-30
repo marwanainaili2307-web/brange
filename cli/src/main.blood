@@ -59,7 +59,7 @@ priv fn run_list(cmd: ListCmd) -> u8 needs { ByteRangeSource, std.sys.Stdio } fa
                     out.push(",")
                 }
                 first = false
-                out.push("{\"name\":${json_escape(entry.name)},\"method\":${entry.method},\"compressed_size\":${entry.compressed_size},\"uncompressed_size\":${entry.uncompressed_size},\"crc32\":${entry.crc32}}")
+                out.push("{\"name\":${brange_core.json_escape(entry.name)},\"method\":${entry.method},\"compressed_size\":${entry.compressed_size},\"uncompressed_size\":${entry.uncompressed_size},\"crc32\":${entry.crc32}}")
             }
         }
         out.push("],\"stats\":${stats_json(stats, archive.total)}}")
@@ -115,7 +115,7 @@ priv fn run_extract(cmd: ExtractCmd) -> u8 needs { ByteRangeSource, std.sys.Fs, 
                 std.sys.Stdio.eprintln("refusing unsafe entry path: ${entry.name}")
                 return 1
             }
-            let body = fetch_entry_bytes(entry, 268435456)?
+            let body = fetch_entry_bytes(entry, archive.total, 268435456)?
             let parent_opt: Option<str> = try std.path.parent(path)
             let parent = parent_opt ?? cmd.out
             std.sys.Fs.make_dir_all(parent)?

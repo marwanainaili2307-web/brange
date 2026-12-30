@@ -1,0 +1,27 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  blood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood v0.0.28
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Version
+        run: blood --version
+      - name: Check
+        run: blood check
+      - name: Test
+        run: blood test
+      - name: Lint
+        run: blood lint
+      - name: Build release CLI
+        run: blood build brange.main --release -o brange
+      - name: Build WASM demo core
+        run: blood build brange_wasm --target wasm32-unknown-unknown --emit cdylib --release -o docs/brange.wasm
+      - name: Live public HTTPS range check (F-Droid)
+        run: ./brange manifest https://f-droid.org/F-Droid.apk --json

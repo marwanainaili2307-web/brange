@@ -1,0 +1,94 @@
+namespace brange_core
+
+/// Hand-rolled JSON writer shared by CLI and WASM (keeps .wasm small).
+pub fn json_escape(text: str) -> str {
+    let out = "\""
+    loop (i: u64 = 0) {
+        if i >= text.len() {
+            break
+        }
+        let c = text.byte(i)
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c < 32 {
+            out.push("\\u00")
+            let hex = "0123456789abcdef"
+            out.push(hex[(c.to_u64() >> 4)..(c.to_u64() >> 4) + 1])
+            out.push(hex[(c.to_u64() & 15)..(c.to_u64() & 15) + 1])
+        } else {
+            out.push(text[i..i + 1])
+        }
+        continue(i + 1)
+    }
+    out.push("\"")
+    move out
+}
+
+pub fn json_str_array(items: Vec<str>) -> str {
+    let out = "["
+    loop (i: u64 = 0) {
+        if i >= items.len() {
+            break
+        }
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(json_escape(items[i]))
+        continue(i + 1)
+    }
+    out.push("]")
+    move out
+}
+
+priv fn opt_str_json(value: Option<str>) -> str {
+    if value is .Some(v) {
+        json_escape(v)
+    } else {
+        "null"
+    }
+}
+
+priv fn opt_u64_json(value: Option<u64>) -> str {
+    if value is .Some(v) {
+        let out = ""
+        out.push_u64(v)
+        move out
+    } else {
+        "null"
+    }
+}
+
+priv fn opt_bool_json(value: Option<bool>) -> str {
+    if value is .Some(v) {
+        if v { "true" } else { "false" }
+    } else {
+        "null"
+    }
+}
+
+pub fn manifest_json(manifest: Manifest) -> str {
+    let out = "{"
+    out.push("\"package\":${opt_str_json(manifest.package)},")
+    out.push("\"version_code\":${opt_u64_json(manifest.version_code)},")
+    out.push("\"version_name\":${opt_str_json(manifest.version_name)},")
+    out.push("\"min_sdk\":${opt_u64_json(manifest.min_sdk)},")
+    out.push("\"target_sdk\":${opt_u64_json(manifest.target_sdk)},")
+    out.push("\"debuggable\":${opt_bool_json(manifest.debuggable)},")
+    out.push("\"allow_backup\":${opt_bool_json(manifest.allow_backup)},")
+    out.push("\"uses_cleartext_traffic\":${opt_bool_json(manifest.uses_cleartext_traffic)},")
+    out.push("\"permissions\":${json_str_array(manifest.permissions)},")
+    out.push("\"exported_activities\":${json_str_array(manifest.exported_activities)},")
+    out.push("\"exported_services\":${json_str_array(manifest.exported_services)},")
+    out.push("\"exported_receivers\":${json_str_array(manifest.exported_receivers)},")
+    out.push("\"exported_providers\":${json_str_array(manifest.exported_providers)}")
+    out.push("}")
+    move out
+}

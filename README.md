@@ -1,78 +1,98 @@
 # brange
 
-Zero-download APK / ZIP / AXML inspector written in [Blood](https://blood-lang.org)
-(v0.0.28+), porting the workflow of `tools/range_apk.py` v2: inspect an APK's
-entry list and `AndroidManifest.xml` summary by fetching only the ZIP tail,
-central directory, and the manifest entry — never the whole file.
+Inspect an APK's entry list and `AndroidManifest.xml` summary **without
+downloading the whole file** — locally, over HTTP Range, or in the browser.
+Written in [Blood](https://blood-lang.org) v0.0.28, porting the workflow of
+`tools/range_apk.py` v2. MIT licensed.
 
-Status: **M1 + M2 done, M3 not started** (stop-and-report gate after M2).
-GitHub repo not created/pushed yet.
+Observed on a real 12.8 MB APK (`Djezzy-3.0.11.apk`): manifest summary in
+**2 range requests, 72,401 of 12,777,846 bytes read (0.5666%)**. Entry list:
+1 request, 65,536 bytes (0.5128%) — the central directory is sliced out of
+the already-fetched 64 KiB tail.
 
-## M1 — pure zero-capability core (`src/`)
+## Why a zero-capability core
 
-- `src/zip.blood` — EOCD + ZIP64 locator/record + central-directory parser
-  over byte slices + logical file size; local-header payload range;
-  stored/raw-deflate decompression via `std.compress` with a hard output cap
-  and exact uncompressed-size check. `NeedRange` error carries the exact
-  byte range a transport must fetch when the ZIP64 record is outside the tail.
-- `src/axml.blood` — binary `AndroidManifest.xml` parser: header, UTF-8 and
-  UTF-16 string pools, resource-ID map, namespace/element chunks, typed
-  attributes. Summary: package, versionCode, versionName, min/target SDK,
-  debuggable, allowBackup, usesCleartextTraffic, permissions, and exported
-  activities/services/receivers/providers (explicit `exported`, else
-  intent-filter presence, else provider targetSdk<17 default).
-- `src/glob.blood` — exact-or-glob name matching (`*`, `?`, `[...]`):
-  a pattern without metacharacters matches only the identical name,
-  never a substring.
-- `src/brange_tests.blood` — synthetic ZIP/ZIP64/AXML (UTF-8 + UTF-16 pools)
-  tests plus `std.Tape` property tests feeding truncated/corrupted/random
-  buffers to every parser: failures are `Error` values, never panics.
+`core/` (`brange_core`) declares `caps: []` in its `package.blood`, so the
+Blood compiler itself rejects any filesystem/network authority in the
+parser — ZIP/EOCD/ZIP64, raw-deflate, binary AXML (UTF-8/UTF-16 string
+pools, resource-ID map, typed attributes, exported components), and
+exact-or-glob name matching are pure functions over byte slices.
+Zero `unsafe` across the workspace, zero dependencies outside Blood
+stdlib + first-party `pkg/`. CRC32 is verified on every entry decompress.
+Property tests (`std.Tape`) feed truncated/corrupted buffers to every
+parser: failures are error values, never panics.
 
-No `Fs`/`Net` capability appears in any M1 signature; zero `unsafe`,
-zero dependencies outside Blood stdlib.
+The same core powers all three front ends:
 
-## M2 — transport + CLI (`cli/`, workspace split)
+- `cli/` (`brange`) — `ByteRangeSource` service with local-file
+  (`std.sys.Fs` seek/read) and HTTP-Range (`pkg/http`) layers: HEAD size
+  probe with `Range: bytes=0-0` fallback, redirect following with Range
+  re-sent, strict `206` enforcement (a `200` range-ignored reply on a
+  >2 MiB file aborts instead of silently downloading it), ZIP64
+  `NeedRange` exact fetch.
+- `wasm/` (`brange_wasm`, also `caps: []`) — the browser demo in `docs/`
+  drives `File.slice()` range reads into the identical parser.
+  Zero upload; a 100+ MB APK is never read whole.
 
-- `core/` is `brange_core` with `caps: []` compiler-enforced; `cli/` is
-  `brange`, depending on `brange_core` + `pkg/http` + `pkg/tls`
-  (grants declared in `workspace.blood`, deps pinned in `package.lock`).
-  CRC32 is verified on every entry decompress (mismatch fails).
-- `ByteRangeSource` service (`size`, `read_range`, `stats`):
-  `LocalFile` via `std.sys.Fs` seek/read; `HttpRange` via `pkg/http` with
-  HEAD size probe, `Range: bytes=0-0` fallback on HEAD 405/403/no-length,
-  manual 301/302/303/307/308 redirect following (max 5, Range re-sent),
-  strict 206 enforcement — a 200 range-ignored response on a >2 MiB file
-  aborts, and the response-body cap stops any silent whole-APK download.
-  ZIP64 `NeedRange` fetches exactly the 56-byte record; a max-size EOCD
-  comment triggers one wider tail fetch.
-- CLI via `@derive(cli.Command)`: `list <file|url> [--glob P] [--json]`,
-  `manifest <file|url> [--json]`, `extract <file|url> <exact-or-glob> [-o DIR]`
-  (zip-slip rejected, CRC verified before writing). Stats
-  (`bytes_fetched/total_bytes`, percent, `range_requests`) print to stderr,
-  or inside JSON. Example: Djezzy APK manifest = 136158/12777846 bytes
-  (1.0655%, 4 range requests).
-- Known gap: `pkg/http` v0.0.28 has no env-proxy support, so on a
-  proxy-only-egress VM public HTTPS fails (`tls protocol: BadRecord at
-  ServerHello`); loopback HTTP range flow is fully verified. `tls.Unaudited`
-  is Blood's unaudited TLS backend — not for production.
-  The CLI allows `http://` and private IPs because the target is
-  user-supplied, like curl.
+## CLI usage
 
-## Planned
+```sh
+export PATH="$HOME/.blood/bin:$PATH"   # blood 0.0.28+
+blood build brange.main --release -o brange
 
-- M3 — parity vs `range_apk.py`/aapt2 on local + HTTPS APKs, bytes-fetched %
-  and wall time; `--target wasm32` core + single-file HTML demo (`File.slice()`,
-  zero upload).
+./brange list     app.apk [--glob '*.dex'] [--json]
+./brange manifest app.apk [--json]
+./brange manifest https://f-droid.org/F-Droid.apk --json
+./brange extract  app.apk AndroidManifest.xml -o out/
+```
+
+`manifest` fetches only the tail, central directory (sliced from the tail
+when it fits), and the manifest entry (header+payload coalesced into one
+range request). Stats — `bytes_fetched / total_bytes`, percent,
+`range_requests` — go to stderr, or inside the JSON. `extract` rejects
+zip-slip paths (`..`, absolute, drive prefixes) and verifies CRC32 before
+writing.
+
+## Benchmarks (observed, this VM)
+
+5 runs, median wall time. `brange` is a fresh process each run; the Python
+baseline is in-process `zipfile` (no process startup, and manifest read
+without AXML parsing), so it is a floor, not a like-for-like race.
+
+| APK | brange manifest | brange list | python read manifest | python namelist | bytes read (manifest) |
+|---|---|---|---|---|---|
+| Djezzy-3.0.11.apk (12.8 MB, 644 entries) | 2.12 ms | 3.14 ms | 3.16 ms | 2.68 ms | 72,401 / 12,777,846 = 0.5666%, 2 requests |
+| config.arm64_v8a.apk (26.5 MB, 10 entries) | 2.04 ms | 1.43 ms | 0.21 ms | 0.09 ms | 66,112 / 26,493,682 = 0.2495%, 2 requests |
+
+Release binary: 2,249,608 bytes. WASM core: 164,549 bytes (75,801 gzipped).
+
+## Browser demo
+
+`docs/index.html` + `docs/brange.wasm` (GitHub Pages ready, no external
+dependencies) — live at https://marwanainaili2307-web.github.io/brange/ : drag-and-drop an `.apk`/`.zip`, see bytes read %, slice
+count, manifest card (package, version, SDKs, `debuggable` / `allowBackup`
+/ `usesCleartextTraffic` flags, permissions, exported components), and a
+searchable entry list. Headless Node smoke test drives the exact same
+exports and reproduces the CLI numbers (2 slices, 72,401 bytes, 0.5666%).
 
 ## Develop
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"   # blood 0.0.28+
 blood check
 blood test
 blood lint
 blood build brange.main --release -o brange
-./brange manifest https://f-droid.org/F-Droid.apk --json
+blood build brange_wasm --target wasm32-unknown-unknown --emit cdylib --release -o docs/brange.wasm
 ```
 
-MIT licensed.
+## Limitations
+
+- HTTPS uses Blood's `tls.Unaudited` backend (the only `pkg/tls` option in
+  v0.0.28) — unaudited, not for production.
+- `pkg/http` v0.0.28 has no HTTP proxy support: on proxy-only-egress
+  networks, public HTTPS range requests fail at the TLS handshake.
+  Direct-egress hosts (and CI) are unaffected; loopback HTTP is verified.
+- The CLI allows `http://` and private IPs because the target is
+  user-supplied, like curl.
+- Exported-component defaults follow the intent-filter rule; not yet
+  diffed against `aapt2` (not installed on the build VM).

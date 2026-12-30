@@ -12,6 +12,9 @@ pub fn fetch_archive() -> ArchiveInfo needs { ByteRangeSource } fails { SourceEr
     let total = ByteRangeSource.size()?
     let tail_len = if total < 65536 { total } else { 65536 }
     let tail = ByteRangeSource.read_range(total - tail_len, tail_len)?
+    let tail_start = total - tail_len
+    let wide_tail: Option<std.bytes.Bytes> = .None
+    let wide_start: u64 = 0
     let eocd = try {
         brange_core.parse_eocd(tail, total)?
     } catch {
@@ -27,6 +30,8 @@ pub fn fetch_archive() -> ArchiveInfo needs { ByteRangeSource } fails { SourceEr
             }
             let wide_len = if total < 262144 { total } else { 262144 }
             let wide = ByteRangeSource.read_range(total - wide_len, wide_len)?
+            wide_start = total - wide_len
+            wide_tail = .Some(wide.clone())
             try {
                 brange_core.parse_eocd(wide, total)?
             } catch {
@@ -39,15 +44,37 @@ pub fn fetch_archive() -> ArchiveInfo needs { ByteRangeSource } fails { SourceEr
         }
         _ => ?
     }
-    let cd = ByteRangeSource.read_range(eocd.cd_offset, eocd.cd_size)?
+    let cd = if eocd.cd_offset >= tail_start && eocd.cd_offset + eocd.cd_size <= total {
+        let sliced = std.bytes.Bytes.with_capacity(eocd.cd_size)
+        sliced.push_bytes(tail.view_range(eocd.cd_offset - tail_start, eocd.cd_offset - tail_start + eocd.cd_size))
+        move sliced
+    } else if wide_tail is .Some(wide) {
+        if eocd.cd_offset >= wide_start && eocd.cd_offset + eocd.cd_size <= total {
+            let sliced = std.bytes.Bytes.with_capacity(eocd.cd_size)
+            sliced.push_bytes(wide.view_range(eocd.cd_offset - wide_start, eocd.cd_offset - wide_start + eocd.cd_size))
+            move sliced
+        } else {
+            ByteRangeSource.read_range(eocd.cd_offset, eocd.cd_size)?
+        }
+    } else {
+        ByteRangeSource.read_range(eocd.cd_offset, eocd.cd_size)?
+    }
     let entries = brange_core.parse_central_directory(cd, eocd.entries)?
     ArchiveInfo { entries, eocd, total }
 }
 
 /// Fetch and decompress one entry (CRC32 verified in brange_core).
-pub fn fetch_entry_bytes(entry: brange_core.Entry, max_out: u64) -> Vec<u8> needs { ByteRangeSource } fails { SourceError, brange_core.Error } {
-    let header = ByteRangeSource.read_range(entry.local_header_offset, 30)?
-    let (start, len) = brange_core.entry_payload_range(header, entry)?
+pub fn fetch_entry_bytes(entry: brange_core.Entry, total: u64, max_out: u64) -> Vec<u8> needs { ByteRangeSource } fails { SourceError, brange_core.Error } {
+    // Speculative coalesce: local header + name + up to 64B extra + payload
+    // in one range request; second fetch only if local_extra_len > 64.
+    let want = 30 + entry.name.len() + 64 + entry.compressed_size
+    let remaining = total - entry.local_header_offset
+    let fetch_len = if want < remaining { want } else { remaining }
+    let chunk = ByteRangeSource.read_range(entry.local_header_offset, fetch_len)?
+    let (start, len) = brange_core.entry_payload_range(chunk, entry)?
+    if start + len <= chunk.len() {
+        return brange_core.decompress_entry(entry, chunk.view_range(start, start + len), max_out)?
+    }
     let payload = ByteRangeSource.read_range(entry.local_header_offset + start, len)?
     brange_core.decompress_entry(entry, payload, max_out)?
 }
@@ -58,7 +85,7 @@ pub fn fetch_manifest() -> (brange_core.Manifest, Stats, u64) needs { ByteRangeS
     if idx == 18446744073709551615 {
         fail brange_core.Error.BadMagic { at: 0 }
     }
-    let axml = fetch_entry_bytes(archive.entries[idx], 67108864)?
+    let axml = fetch_entry_bytes(archive.entries[idx], archive.total, 67108864)?
     let manifest = brange_core.parse_manifest(axml)?
     (manifest, ByteRangeSource.stats(), archive.total)
 }
@@ -84,53 +111,6 @@ pub fn safe_extract_path(dir: str, name: str) -> Option<str> {
     }
     out.push(name)
     .Some(move out)
-}
-
-pub fn json_escape(text: str) -> str {
-    let out = "\""
-    loop (i: u64 = 0) {
-        if i >= text.len() {
-            break
-        }
-        let c = text.byte(i)
-        if c == 34 {
-            out.push("\\\"")
-        } else if c == 92 {
-            out.push("\\\\")
-        } else if c == 10 {
-            out.push("\\n")
-        } else if c == 13 {
-            out.push("\\r")
-        } else if c == 9 {
-            out.push("\\t")
-        } else if c < 32 {
-            out.push("\\u00")
-            let hex = "0123456789abcdef"
-            out.push(hex[(c.to_u64() >> 4)..(c.to_u64() >> 4) + 1])
-            out.push(hex[(c.to_u64() & 15)..(c.to_u64() & 15) + 1])
-        } else {
-            out.push(text[i..i + 1])
-        }
-        continue(i + 1)
-    }
-    out.push("\"")
-    move out
-}
-
-pub fn json_str_array(items: Vec<str>) -> str {
-    let out = "["
-    loop (i: u64 = 0) {
-        if i >= items.len() {
-            break
-        }
-        if i > 0 {
-            out.push(",")
-        }
-        out.push(json_escape(items[i]))
-        continue(i + 1)
-    }
-    out.push("]")
-    move out
 }
 
 pub fn percent_text(bytes_fetched: u64, total: u64) -> str {
@@ -159,47 +139,6 @@ pub fn stats_json(stats: Stats, total: u64) -> str {
     "{\"bytes_fetched\":${stats.bytes_fetched},\"total_bytes\":$total,\"percent\":${percent_text(stats.bytes_fetched, total)},\"range_requests\":${stats.requests}}"
 }
 
-priv fn opt_str_json(value: Option<str>) -> str {
-    if value is .Some(v) {
-        json_escape(v)
-    } else {
-        "null"
-    }
-}
-
-priv fn opt_u64_json(value: Option<u64>) -> str {
-    if value is .Some(v) {
-        let out = ""
-        out.push_u64(v)
-        move out
-    } else {
-        "null"
-    }
-}
-
-priv fn opt_bool_json(value: Option<bool>) -> str {
-    if value is .Some(v) {
-        if v { "true" } else { "false" }
-    } else {
-        "null"
-    }
-}
-
 pub fn manifest_json(manifest: brange_core.Manifest, stats: Stats, total: u64) -> str {
-    let out = "{\"manifest\":{"
-    out.push("\"package\":${opt_str_json(manifest.package)},")
-    out.push("\"version_code\":${opt_u64_json(manifest.version_code)},")
-    out.push("\"version_name\":${opt_str_json(manifest.version_name)},")
-    out.push("\"min_sdk\":${opt_u64_json(manifest.min_sdk)},")
-    out.push("\"target_sdk\":${opt_u64_json(manifest.target_sdk)},")
-    out.push("\"debuggable\":${opt_bool_json(manifest.debuggable)},")
-    out.push("\"allow_backup\":${opt_bool_json(manifest.allow_backup)},")
-    out.push("\"uses_cleartext_traffic\":${opt_bool_json(manifest.uses_cleartext_traffic)},")
-    out.push("\"permissions\":${json_str_array(manifest.permissions)},")
-    out.push("\"exported_activities\":${json_str_array(manifest.exported_activities)},")
-    out.push("\"exported_services\":${json_str_array(manifest.exported_services)},")
-    out.push("\"exported_receivers\":${json_str_array(manifest.exported_receivers)},")
-    out.push("\"exported_providers\":${json_str_array(manifest.exported_providers)}")
-    out.push("},\"stats\":${stats_json(stats, total)}}")
-    move out
+    "{\"manifest\":${brange_core.manifest_json(manifest)},\"stats\":${stats_json(stats, total)}}"
 }

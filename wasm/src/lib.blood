@@ -1,0 +1,101 @@
+namespace brange_wasm
+
+/// WASM exports for the zero-upload browser demo. JS drives File.slice()
+/// range reads and passes each slice in; every export writes a JSON
+/// document into the caller buffer and returns its byte length (retry
+/// with a bigger buffer when the return value exceeds capacity).
+priv fn emit(text: str, mut out: [u8]) -> i32 {
+    let n = if text.len() < out.len() { text.len() } else { out.len() }
+    loop (i: u64 = 0) {
+        if i >= n {
+            break
+        }
+        out[i] = text.byte(i)
+        continue(i + 1)
+    }
+    text.len().to_i32()
+}
+
+priv fn error_json(what: str) -> str {
+    "{\"error\":${brange_core.json_escape(what)}}"
+}
+
+/// Parse EOCD from tail bytes. Returns
+/// {"entries":N,"cd_offset":N,"cd_size":N,"zip64":bool} or
+/// {"need_range":{"offset":N,"len":N}} for a ZIP64 record outside the tail.
+@export("brange_eocd")
+pub fn brange_eocd(tail: [u8], total: u64, mut out: [u8]) -> i32 {
+    let text = try {
+        let eocd = brange_core.parse_eocd(tail, total)?
+        "{\"entries\":${eocd.entries},\"cd_offset\":${eocd.cd_offset},\"cd_size\":${eocd.cd_size},\"zip64\":${eocd.zip64}}"
+    } catch {
+        brange_core.Error.NeedRange { offset, len } => "{\"need_range\":{\"offset\":$offset,\"len\":$len}}",
+        brange_core.Error.Truncated { .. } | brange_core.Error.BadMagic { .. } | brange_core.Error.Unsupported { .. } | brange_core.Error.TooLarge { .. } | brange_core.Error.BadOffset { .. } | brange_core.Error.BadDeflate | brange_core.Error.SizeMismatch { .. } | brange_core.Error.CrcMismatch { .. } => error_json("no end-of-central-directory found in tail"),
+    }
+    emit(text, mut out)
+}
+
+/// Parse a fetched ZIP64 record (the NeedRange follow-up).
+@export("brange_zip64_record")
+pub fn brange_zip64_record(record: [u8], mut out: [u8]) -> i32 {
+    let text = try {
+        let eocd = brange_core.parse_zip64_record(record, 0)?
+        "{\"entries\":${eocd.entries},\"cd_offset\":${eocd.cd_offset},\"cd_size\":${eocd.cd_size},\"zip64\":true}"
+    } catch {
+        brange_core.Error.Truncated { .. } | brange_core.Error.BadMagic { .. } | brange_core.Error.Unsupported { .. } | brange_core.Error.TooLarge { .. } | brange_core.Error.BadOffset { .. } | brange_core.Error.BadDeflate | brange_core.Error.SizeMismatch { .. } | brange_core.Error.CrcMismatch { .. } | brange_core.Error.NeedRange { .. } => error_json("bad zip64 record"),
+    }
+    emit(text, mut out)
+}
+
+/// Parse central-directory bytes into a JSON entry array.
+@export("brange_cd")
+pub fn brange_cd(cd: [u8], expected: u64, mut out: [u8]) -> i32 {
+    let text = try {
+        let entries = brange_core.parse_central_directory(cd, expected)?
+        let json = "["
+        loop (i: u64 = 0) {
+            if i >= entries.len() {
+                break
+            }
+            if i > 0 {
+                json.push(",")
+            }
+            let e = entries[i]
+            json.push("{\"name\":${brange_core.json_escape(e.name)},\"method\":${e.method},\"crc32\":${e.crc32},\"compressed_size\":${e.compressed_size},\"uncompressed_size\":${e.uncompressed_size},\"local_header_offset\":${e.local_header_offset}}")
+            continue(i + 1)
+        }
+        json.push("]")
+        move json
+    } catch {
+        brange_core.Error.Truncated { .. } | brange_core.Error.BadMagic { .. } | brange_core.Error.Unsupported { .. } | brange_core.Error.TooLarge { .. } | brange_core.Error.BadOffset { .. } | brange_core.Error.BadDeflate | brange_core.Error.SizeMismatch { .. } | brange_core.Error.CrcMismatch { .. } | brange_core.Error.NeedRange { .. } => error_json("bad central directory"),
+    }
+    emit(text, mut out)
+}
+
+/// Parse AndroidManifest.xml from coalesced local-header+payload bytes.
+/// CRC32 is verified inside brange_core before AXML parsing.
+@export("brange_manifest")
+pub fn brange_manifest(chunk: [u8], method: u64, crc32: u64, compressed_size: u64, uncompressed_size: u64, mut out: [u8]) -> i32 {
+    let text = try {
+        let entry = brange_core.Entry {
+            name: "AndroidManifest.xml",
+            method,
+            flags: 0,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset: 0,
+        }
+        let (start, len) = brange_core.entry_payload_range(chunk, entry)?
+        if start + len > chunk.len() {
+            error_json("need_more")
+        } else {
+            let axml = brange_core.decompress_entry(entry, chunk[start..start + len], 67108864)?
+            let manifest = brange_core.parse_manifest(axml)?
+            brange_core.manifest_json(manifest)
+        }
+    } catch {
+        brange_core.Error.Truncated { .. } | brange_core.Error.BadMagic { .. } | brange_core.Error.Unsupported { .. } | brange_core.Error.TooLarge { .. } | brange_core.Error.BadOffset { .. } | brange_core.Error.BadDeflate | brange_core.Error.SizeMismatch { .. } | brange_core.Error.CrcMismatch { .. } | brange_core.Error.NeedRange { .. } => error_json("bad manifest entry"),
+    }
+    emit(text, mut out)
+}

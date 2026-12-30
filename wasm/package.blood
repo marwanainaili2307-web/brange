@@ -1,0 +1,9 @@
+Package {
+    name: "brange_wasm"
+    version: "0.3.0"
+    caps: []
+    ffi: Ffi { symbols: ["brange_eocd", "brange_zip64_record", "brange_cd", "brange_manifest"] }
+    deps: [
+        Dep { name: "brange_core", caps: [] }
+    ]
+}

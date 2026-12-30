@@ -1,0 +1,62 @@
+# brange M3 proof — 2026-12-30T23:01:57Z
+$ blood check
+ok: check
+
+$ blood test
+query-v2 test scope=workspace
+brange_core.fuzz axml truncated and corrupted never panics (depth 0, Direct) vm
+  pass cases=8
+brange_core.fuzz zip truncated and corrupted never panics (depth 0, Direct) vm
+  pass cases=8
+brange_core.fuzz zip64 truncated never panics (depth 0, Direct) vm
+  pass cases=8
+ok listed=0 picked=18 executed=8 passed=18 failed=0 skipped=0 refused=0 cached=10
+
+$ blood lint
+ok: 0 lint findings
+
+$ grep -rn Unsafe core/src cli/src wasm/src core/lib.blood
+grep_exit=1 (1 = zero hits)
+
+$ blood build brange.main --release -o /tmp/brange-bin
+ok: built brange.main -> /tmp/brange-bin
+2249608 /tmp/brange-bin
+
+$ brange list Djezzy-3.0.11.apk --glob '*.dex'
+classes.dex	0	8937304	8937304
+classes2.dex	0	208152	208152
+classes3.dex	0	158484	158484
+bytes_fetched=65536 total_bytes=12777846 percent=0.5128 range_requests=1
+
+$ brange manifest Djezzy-3.0.11.apk --json
+{"manifest":{"package":"com.djezzy.internet","version_code":40087,"version_name":"3.0.11","min_sdk":24,"target_sdk":36,"debuggable":null,"allow_backup":false,"uses_cleartext_traffic":null,"permissions":["android.permission.INTERNET","android.permission.READ_CONTACTS","android.permission.POST_NOTIFICATIONS","android.permission.ACTIVITY_RECOGNITION","android.permission.CAMERA","android.permission.ACCESS_FINE_LOCATION","android.permission.ACCESS_COARSE_LOCATION","com.google.android.gms.permission.AD_ID","android.permission.RECORD_AUDIO","android.permission.WRITE_EXTERNAL_STORAGE","android.permission.READ_EXTERNAL_STORAGE","android.permission.ACCESS_NETWORK_STATE","android.permission.READ_PHONE_STATE","android.permission.WAKE_LOCK","android.permission.USE_BIOMETRIC","android.permission.USE_FINGERPRINT","android.permission.VIBRATE","com.google.android.c2dm.permission.RECEIVE","com.google.android.finsky.permission.BIND_GET_INSTALL_REFERRER_SERVICE","android.permission.ACCESS_ADSERVICES_ATTRIBUTION","android.permission.ACCESS_ADSERVICES_AD_ID","com.djezzy.internet.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"],"exported_activities":["com.djezzy.internet.MainActivity"],"exported_services":["com.google.android.gms.auth.api.signin.RevocationBoundService"],"exported_receivers":["io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingReceiver","com.google.firebase.iid.FirebaseInstanceIdReceiver","androidx.profileinstaller.ProfileInstallReceiver"],"exported_providers":[]},"stats":{"bytes_fetched":72401,"total_bytes":12777846,"percent":0.5666,"range_requests":2}}
+
+$ blood build brange_wasm --target wasm32-unknown-unknown --emit cdylib --release -o docs/brange.wasm
+ok: built brange_wasm -> docs/brange.wasm
+164549 docs/brange.wasm
+docs/brange.wasm: WebAssembly (wasm) binary module version 0x1 (MVP)
+
+$ node wasm_smoke.mjs (headless, Djezzy slices)
+exports: memory,__wasm_call_ctors,blood_alloc,blood_free,__blood_last_trap_ptr,brange_manifest,brange_cd,brange_eocd,brange_zip64_record
+eocd: {"entries":644,"cd_offset":12713984,"cd_size":63840,"zip64":false}
+entries: 644 first: {"name":"AndroidManifest.xml","method":8,"crc32":1796095220,"compressed_size":6752,"uncompressed_size":35120,"local_header_offset":0}
+manifest package: com.djezzy.internet 40087 3.0.11 min 24 target 36 perms 22
+slices=2 bytes_read=72401 total=12777846 percent=0.5666
+WASM_SMOKE_OK
+
+$ python3 bench.py (5 runs, median; brange=fresh process, python=in-process zipfile)
+== ~/workspace/djezzy/Djezzy-3.0.11.apk
+brange manifest --json: median 2.00 ms  runs [2.49, 2.07, 1.85, 1.75, 2.0]
+brange list: median 3.31 ms  runs [3.17, 3.31, 3.21, 3.36, 3.78]
+python zipfile read manifest (no AXML parse): median 2.83 ms  runs [5.06, 2.92, 2.83, 2.74, 2.73]
+python zipfile namelist: median 2.55 ms  runs [2.56, 2.61, 2.55, 2.51, 2.5]
+stats: {'bytes_fetched': 72401, 'total_bytes': 12777846, 'percent': 0.5666, 'range_requests': 2}
+== ~/workspace/djezzy/config.arm64_v8a.apk
+brange manifest --json: median 1.55 ms  runs [1.68, 1.65, 1.5, 1.4, 1.55]
+brange list: median 1.49 ms  runs [1.45, 1.84, 1.52, 1.49, 1.41]
+python zipfile read manifest (no AXML parse): median 0.14 ms  runs [0.27, 0.15, 0.14, 0.11, 0.11]
+python zipfile namelist: median 0.07 ms  runs [0.11, 0.08, 0.07, 0.07, 0.07]
+stats: {'bytes_fetched': 66112, 'total_bytes': 26493682, 'percent': 0.2495, 'range_requests': 2}
+
+$ which aapt2
+aapt2_exit=1 (not installed)

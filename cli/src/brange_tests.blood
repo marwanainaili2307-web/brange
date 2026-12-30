@@ -128,14 +128,15 @@ test "mock exact range count and byte budget" {
         let archive = fetch_archive()?
         assert archive.entries.len() == 1
         let stats1 = ByteRangeSource.stats()
-        assert stats1.requests == 2
-        // tail = whole small file, then central directory (51 bytes)
-        assert stats1.bytes_fetched == total + 51
-        let body = fetch_entry_bytes(archive.entries[0], 1048576)?
+        assert stats1.requests == 1
+        // tail = whole small file; central directory sliced from it, no 2nd read
+        assert stats1.bytes_fetched == total
+        let body = fetch_entry_bytes(archive.entries[0], archive.total, 1048576)?
         assert std.text.from_utf8_lossy(body) == "hello-brange"
         let stats2 = ByteRangeSource.stats()
-        assert stats2.requests == 4
-        assert stats2.bytes_fetched == total + 51 + 30 + 12
+        assert stats2.requests == 2
+        // coalesced header+payload: min(remaining, 30 + 5 + 64 + 12) = 111
+        assert stats2.bytes_fetched == total + 111
     }
 }
 
@@ -157,7 +158,7 @@ test "mock crc mismatch fails entry fetch" {
     let data = build_archive(false, 0, true)
     provide { ByteRangeSource.Mock(move data) } {
         let archive = fetch_archive()?
-        let body: Option<Vec<u8>> = try fetch_entry_bytes(archive.entries[0], 1048576)
+        let body: Option<Vec<u8>> = try fetch_entry_bytes(archive.entries[0], archive.total, 1048576)
         assert body == .None
     }
 }
@@ -248,7 +249,7 @@ test "mock max-comment zip64 retries with wider tail" {
         let archive = fetch_archive()?
         assert archive.entries.len() == 1
         let stats = ByteRangeSource.stats()
-        assert stats.requests == 3
-        assert stats.bytes_fetched == 65536 + total + 79
+        assert stats.requests == 2
+        assert stats.bytes_fetched == 65536 + total
     }
 }

@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>brange — inspect an APK without reading the whole file</title>
+<style>
+  :root { --bg:#101216; --panel:#171a20; --line:#262b35; --text:#e8e6e1; --muted:#9a958c; --accent:#e8a33d; --bad:#e05d4f; --good:#7fb069; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui, sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 18px 60px; }
+  h1 { font-size:30px; margin:0 0 4px; letter-spacing:-.5px; }
+  h1 .dot { color:var(--accent); }
+  .sub { color:var(--muted); margin:0 0 22px; max-width:60ch; }
+  #drop { border:1.5px dashed #3a4150; border-radius:14px; padding:38px 20px; text-align:center; cursor:pointer; background:var(--panel); }
+  #drop.over { border-color:var(--accent); }
+  #drop strong { color:var(--accent); }
+  #drop p { margin:6px 0 0; color:var(--muted); font-size:14px; }
+  .stats { display:flex; flex-wrap:wrap; gap:10px; margin:18px 0; }
+  .stat { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 14px; min-width:130px; }
+  .stat b { display:block; font:600 20px ui-monospace, monospace; }
+  .stat span { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.06em; }
+  .bar { height:6px; background:#22262f; border-radius:3px; overflow:hidden; margin:4px 0 18px; }
+  .bar i { display:block; height:100%; background:var(--accent); width:0; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px; margin:14px 0; }
+  section h2 { margin:0 0 12px; font-size:17px; }
+  dl { display:grid; grid-template-columns:170px 1fr; gap:6px 14px; margin:0; }
+  dt { color:var(--muted); } dd { margin:0; font-family:ui-monospace, monospace; word-break:break-all; }
+  .flag-bad { color:var(--bad); font-weight:600; } .flag-good { color:var(--good); }
+  ul { margin:6px 0; padding-left:18px; font-family:ui-monospace, monospace; font-size:13.5px; }
+  details { margin-top:10px; } summary { cursor:pointer; color:var(--muted); }
+  #search { width:100%; padding:11px 13px; border-radius:9px; border:1px solid var(--line); background:#0d0f13; color:var(--text); font-size:15px; }
+  table { width:100%; border-collapse:collapse; font:13px ui-monospace, monospace; margin-top:10px; }
+  td, th { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); word-break:break-all; }
+  th { color:var(--muted); font-weight:500; }
+  .num { text-align:right; white-space:nowrap; }
+  #error { color:var(--bad); white-space:pre-wrap; }
+  footer { color:var(--muted); font-size:13.5px; margin-top:26px; }
+  a { color:var(--accent); }
+  @media (max-width:560px) { dl { grid-template-columns:120px 1fr; } h1 { font-size:25px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>brange<span class="dot">.</span></h1>
+  <p class="sub">Drop an APK or ZIP. Your browser reads only the tail, the central
+  directory, and <code>AndroidManifest.xml</code> — via <code>File.slice()</code>,
+  parsed by a zero-capability Blood core compiled to WebAssembly.
+  Nothing is uploaded, and a 100&nbsp;MB file is never read whole.</p>
+
+  <div id="drop" tabindex="0">
+    <strong>Drop .apk / .zip here</strong> or tap to choose
+    <p id="fname">no file yet</p>
+    <input id="file" type="file" accept=".apk,.zip" hidden>
+  </div>
+  <p id="error"></p>
+
+  <div id="result" hidden>
+    <div class="stats">
+      <div class="stat"><b id="s-bytes">–</b><span>bytes read</span></div>
+      <div class="stat"><b id="s-total">–</b><span>total bytes</span></div>
+      <div class="stat"><b id="s-pct">–</b><span>read</span></div>
+      <div class="stat"><b id="s-slices">–</b><span>range slices</span></div>
+      <div class="stat"><b id="s-entries">–</b><span>entries</span></div>
+    </div>
+    <div class="bar"><i id="bar-fill"></i></div>
+
+    <section id="manifest-card" hidden>
+      <h2>AndroidManifest.xml</h2>
+      <dl id="manifest-fields"></dl>
+      <details open><summary id="perm-summary">Permissions</summary><ul id="perms"></ul></details>
+      <details><summary>Exported components</summary><ul id="exported"></ul></details>
+    </section>
+
+    <section>
+      <h2>Entries</h2>
+      <input id="search" type="search" placeholder="Filter entries… (e.g. .dex, res/, lib/)">
+      <table><thead><tr><th>name</th><th class="num">method</th><th class="num">compressed</th><th class="num">size</th></tr></thead>
+      <tbody id="rows"></tbody></table>
+      <p id="rows-note" style="color:var(--muted);font-size:13px"></p>
+    </section>
+  </div>
+
+  <footer>Same parser as the <code>brange</code> CLI: EOCD/ZIP64 + central directory +
+  binary AXML in Blood, <code>caps: []</code>, zero unsafe. CRC32 verified before parsing.</footer>
+</main>
+<script>
+"use strict";
+let wasm = null, entries = [];
+const $ = id => document.getElementById(id);
+
+async function loadWasm() {
+  if (wasm) return wasm;
+  const res = await fetch("brange.wasm");
+  const { instance } = await WebAssembly.instantiate(await res.arrayBuffer(), {});
+  if (instance.exports.__wasm_call_ctors) instance.exports.__wasm_call_ctors();
+  wasm = instance.exports;
+  return wasm;
+}
+function call(e, fn, input, ...args) {
+  const mem = () => new Uint8Array(e.memory.buffer);
+  const inPtr = e.blood_alloc(input.length, 16) >>> 0;
+  mem().set(input, inPtr);
+  let cap = 1 << 20, outPtr = e.blood_alloc(cap, 16) >>> 0;
+  let n = fn(inPtr, input.length, ...args, outPtr, cap);
+  if (n > cap) { e.blood_free(outPtr, cap); cap = n; outPtr = e.blood_alloc(cap, 16) >>> 0; n = fn(inPtr, input.length, ...args, outPtr, cap); }
+  const text = new TextDecoder().decode(mem().slice(outPtr, outPtr + n));
+  e.blood_free(inPtr, input.length); e.blood_free(outPtr, cap);
+  return JSON.parse(text);
+}
+
+async function inspect(file) {
+  const e = await loadWasm();
+  const total = file.size;
+  let slices = 0, bytes = 0;
+  const slice = async (a, b) => { slices++; bytes += b - a; return new Uint8Array(await file.slice(a, b).arrayBuffer()); };
+
+  let tailLen = Math.min(total, 65536);
+  let tail = await slice(total - tailLen, total);
+  let eocd = call(e, e.brange_eocd, tail, BigInt(total));
+  if (eocd.error && tailLen < total) {           // max-size comment pushed EOCD out of tail
+    tailLen = Math.min(total, 262144);
+    tail = await slice(total - tailLen, total);
+    eocd = call(e, e.brange_eocd, tail, BigInt(total));
+  }
+  if (eocd.need_range) {                          // ZIP64 record outside tail: exact fetch
+    const rec = await slice(eocd.need_range.offset, eocd.need_range.offset + eocd.need_range.len);
+    eocd = call(e, e.brange_zip64_record, rec);
+  }
+  if (eocd.error) throw new Error(eocd.error);
+
+  let cd;
+  const tailStart = total - tailLen;
+  if (eocd.cd_offset >= tailStart && eocd.cd_offset + eocd.cd_size <= total)
+    cd = tail.subarray(eocd.cd_offset - tailStart, eocd.cd_offset - tailStart + eocd.cd_size);
+  else
+    cd = await slice(eocd.cd_offset, eocd.cd_offset + eocd.cd_size);
+  entries = call(e, e.brange_cd, cd, BigInt(eocd.entries));
+  if (entries.error) throw new Error(entries.error);
+
+  let manifest = null;
+  const m = entries.find(x => x.name === "AndroidManifest.xml");
+  if (m) {
+    const want = Math.min(total - m.local_header_offset, 30 + m.name.length + 64 + m.compressed_size);
+    let chunk = await slice(m.local_header_offset, m.local_header_offset + want);
+    manifest = call(e, e.brange_manifest, chunk, BigInt(m.method), BigInt(m.crc32), BigInt(m.compressed_size), BigInt(m.uncompressed_size));
+    if (manifest.error === "need_more") {         // local extra > 64: one exact second slice
+      chunk = await slice(m.local_header_offset, Math.min(total, m.local_header_offset + 30 + m.name.length + 65536 + m.compressed_size));
+      manifest = call(e, e.brange_manifest, chunk, BigInt(m.method), BigInt(m.crc32), BigInt(m.compressed_size), BigInt(m.uncompressed_size));
+    }
+    if (manifest.error) manifest = null;
+  }
+  return { total, slices, bytes, manifest };
+}
+
+function flag(v, badWhenTrue) {
+  if (v === null || v === undefined) return "—";
+  const bad = badWhenTrue ? v : !v;
+  return `<span class="${bad ? "flag-bad" : "flag-good"}">${v}</span>`;
+}
+function render(file, r) {
+  $("result").hidden = false;
+  $("s-bytes").textContent = r.bytes.toLocaleString();
+  $("s-total").textContent = r.total.toLocaleString();
+  $("s-pct").textContent = (r.bytes / r.total * 100).toFixed(4) + "%";
+  $("s-slices").textContent = r.slices;
+  $("s-entries").textContent = entries.length.toLocaleString();
+  $("bar-fill").style.width = Math.max(0.4, r.bytes / r.total * 100) + "%";
+  const m = r.manifest;
+  $("manifest-card").hidden = !m;
+  if (m) {
+    $("manifest-fields").innerHTML = [
+      ["package", m.package], ["version", `${m.version_name ?? "—"} (${m.version_code ?? "—"})`],
+      ["minSdk / targetSdk", `${m.min_sdk ?? "—"} / ${m.target_sdk ?? "—"}`],
+      ["debuggable", flag(m.debuggable, true)],
+      ["allowBackup", flag(m.allow_backup, true)],
+      ["usesCleartextTraffic", flag(m.uses_cleartext_traffic, true)],
+    ].map(([k, v]) => `<dt>${k}</dt><dd>${v ?? "—"}</dd>`).join("");
+    $("perm-summary").textContent = `Permissions (${m.permissions.length})`;
+    $("perms").innerHTML = m.permissions.map(p => `<li>${p}</li>`).join("");
+    const exp = [...m.exported_activities.map(x => "activity " + x), ...m.exported_services.map(x => "service " + x),
+                 ...m.exported_receivers.map(x => "receiver " + x), ...m.exported_providers.map(x => "provider " + x)];
+    $("exported").innerHTML = exp.length ? exp.map(p => `<li>${p}</li>`).join("") : "<li>none</li>";
+  }
+  renderRows("");
+}
+function renderRows(q) {
+  const rows = entries.filter(x => x.name.toLowerCase().includes(q.toLowerCase()));
+  $("rows").innerHTML = rows.slice(0, 500).map(x =>
+    `<tr><td>${x.name}</td><td class="num">${x.method}</td><td class="num">${x.compressed_size.toLocaleString()}</td><td class="num">${x.uncompressed_size.toLocaleString()}</td></tr>`).join("");
+  $("rows-note").textContent = rows.length > 500 ? `showing 500 of ${rows.length.toLocaleString()} matches` : `${rows.length.toLocaleString()} entries`;
+}
+async function handle(file) {
+  if (!file) return;
+  $("error").textContent = "";
+  $("fname").textContent = `${file.name} — ${(file.size / 1048576).toFixed(1)} MiB`;
+  try { render(file, await inspect(file)); }
+  catch (err) { $("error").textContent = "Could not inspect: " + err.message; }
+}
+const drop = $("drop"), input = $("file");
+drop.addEventListener("click", () => input.click());
+input.addEventListener("change", () => handle(input.files[0]));
+["dragover", "dragenter"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => handle(e.dataTransfer.files[0]));
+$("search").addEventListener("input", e => renderRows(e.target.value));
+</script>
+</body>
+</html>
