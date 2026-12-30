@@ -1,0 +1,324 @@
+namespace brange
+
+/// M1 pure core: ZIP central-directory parsing over byte slices.
+/// No Fs/Net capability appears in any signature in this file.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Truncated { at: u64 },
+    BadMagic { at: u64 },
+    Unsupported { what: u64 },
+    TooLarge { size: u64 },
+    BadOffset { at: u64 },
+    BadDeflate,
+    SizeMismatch { want: u64, got: u64 },
+    NeedRange { offset: u64, len: u64 },
+}
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub name: str,
+    pub method: u64 = 0,
+    pub flags: u64 = 0,
+    pub crc32: u64 = 0,
+    pub compressed_size: u64 = 0,
+    pub uncompressed_size: u64 = 0,
+    pub local_header_offset: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Eocd {
+    pub entries: u64 = 0,
+    pub cd_offset: u64 = 0,
+    pub cd_size: u64 = 0,
+    pub eocd_offset: u64 = 0,
+    pub zip64: bool = false,
+    pub comment_len: u64 = 0,
+}
+
+pub struct Archive {
+    pub entries: Vec<Entry>,
+    pub eocd: Eocd,
+}
+
+priv fn need(d: [u8], at: u64, n: u64) fails { Error } {
+    if at > d.len() || n > d.len() - at {
+        fail .Truncated { at }
+    }
+}
+
+priv fn u16le(d: [u8], at: u64) -> u64 fails { Error } {
+    need(d, at, 2)?
+    d[at].to_u64() | (d[at + 1].to_u64() << 8)
+}
+
+priv fn u32le(d: [u8], at: u64) -> u64 fails { Error } {
+    need(d, at, 4)?
+    d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+priv fn u64le(d: [u8], at: u64) -> u64 fails { Error } {
+    need(d, at, 8)?
+    let lo = u32le(d, at)?
+    let hi = u32le(d, at + 4)?
+    lo | (hi << 32)
+}
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { Error } {
+    if a > 18446744073709551615 - b {
+        fail .BadOffset { at: a }
+    }
+    a + b
+}
+
+/// Locate and parse the End Of Central Directory record in `tail`, the last
+/// bytes of a file of logical size `file_size` (tail may be the whole file).
+/// ZIP64 locator/record are resolved when present in `tail`; if the ZIP64
+/// record lies before `tail`, fails NeedRange with its exact range so a
+/// range transport (M2) can fetch precisely those bytes.
+pub fn parse_eocd(tail: [u8], file_size: u64) -> Eocd fails { Error } {
+    if tail.len() < 22 || file_size < tail.len() {
+        fail .Truncated { at: 0 }
+    }
+    let tail_start = file_size - tail.len()
+    // Scan backwards for EOCD signature 0x06054b50 with a comment length
+    // that lands exactly on EOF; this rejects signature bytes in comments.
+    let found = loop (i: u64 = tail.len() - 22) {
+        if u32le(tail, i)? == 101010256 {
+            let comment = u16le(tail, i + 20)?
+            if i + 22 + comment == tail.len() {
+                break i
+            }
+        }
+        if i == 0 {
+            break 18446744073709551615
+        }
+        continue(i - 1)
+    }
+    if found == 18446744073709551615 {
+        fail .BadMagic { at: tail_start }
+    }
+    let disk = u16le(tail, found + 4)?
+    let cd_disk = u16le(tail, found + 6)?
+    if disk != 0 || cd_disk != 0 {
+        fail .Unsupported { what: 1 }
+    }
+    let entries = u16le(tail, found + 10)?
+    let cd_size = u32le(tail, found + 12)?
+    let cd_offset = u32le(tail, found + 16)?
+    let comment_len = u16le(tail, found + 20)?
+    let zip64 = false
+    let sentinel = entries == 65535 || cd_size == 4294967295 || cd_offset == 4294967295
+    // ZIP64 locator (20 bytes) sits immediately before the EOCD when present.
+    if found >= 20 && u32le(tail, found - 20)? == 117853008 {
+        zip64 = true
+        let rec_offset = u64le(tail, found - 20 + 8)?
+        let rec_total_disks = u32le(tail, found - 20 + 16)?
+        if rec_total_disks > 1 {
+            fail .Unsupported { what: 2 }
+        }
+        if rec_offset < tail_start {
+            fail .NeedRange { offset: rec_offset, len: 56 }
+        }
+        let r = rec_offset - tail_start
+        if r + 56 > found - 20 {
+            // Record may be larger than 56; only the fixed part is required,
+            // but it must end where the locator begins.
+            if r >= found - 20 {
+                fail .BadOffset { at: rec_offset }
+            }
+        }
+        if u32le(tail, r)? != 101075792 {
+            fail .BadMagic { at: rec_offset }
+        }
+        let rec_size = u64le(tail, r + 4)?
+        if rec_size < 44 {
+            fail .Truncated { at: rec_offset }
+        }
+        if u32le(tail, r + 16)? != 0 || u32le(tail, r + 20)? != 0 {
+            fail .Unsupported { what: 3 }
+        }
+        entries = u64le(tail, r + 32)?
+        cd_size = u64le(tail, r + 40)?
+        cd_offset = u64le(tail, r + 48)?
+    } else if sentinel {
+        fail .Truncated { at: tail_start + found }
+    }
+    if cd_offset > file_size || cd_size > file_size - cd_offset {
+        fail .BadOffset { at: cd_offset }
+    }
+    Eocd {
+        entries,
+        cd_offset,
+        cd_size,
+        eocd_offset: tail_start + found,
+        zip64,
+        comment_len,
+    }
+}
+
+/// Parse central-directory bytes `cd` (exactly the cd_size range) into entries.
+/// ZIP64 extra field (0x0001) supplies sentinel sizes/offsets in spec order:
+/// uncompressed, compressed, local-header offset, disk -- each present only
+/// when its fixed field holds the sentinel value.
+pub fn parse_central_directory(cd: [u8], expected_entries: u64) -> Vec<Entry> fails { Error } {
+    let entries: Vec<Entry> = []
+    let at: u64 = 0
+    loop {
+        if entries.len() >= expected_entries {
+            break
+        }
+        if at + 46 > cd.len() {
+            fail .Truncated { at }
+        }
+        if u32le(cd, at)? != 33639248 {
+            fail .BadMagic { at }
+        }
+        let flags = u16le(cd, at + 8)?
+        let method = u16le(cd, at + 10)?
+        let crc32 = u32le(cd, at + 16)?
+        let compressed = u32le(cd, at + 20)?
+        let uncompressed = u32le(cd, at + 24)?
+        let name_len = u16le(cd, at + 28)?
+        let extra_len = u16le(cd, at + 30)?
+        let comment_len = u16le(cd, at + 32)?
+        let disk_start = u16le(cd, at + 34)?
+        let local_offset = u32le(cd, at + 42)?
+        let name_at = at + 46
+        let extra_at = checked_add(name_at, name_len)?
+        let end = checked_add(checked_add(extra_at, extra_len)?, comment_len)?
+        if end > cd.len() {
+            fail .Truncated { at }
+        }
+        let name = std.text.from_utf8_lossy(cd[name_at..extra_at])
+        // Walk extra fields for ZIP64 (0x0001).
+        let x = extra_at
+        let extra_end = extra_at + extra_len
+        loop {
+            if x + 4 > extra_end {
+                break
+            }
+            let tag = u16le(cd, x)?
+            let size = u16le(cd, x + 2)?
+            let body = x + 4
+            if body + size > extra_end {
+                fail .Truncated { at: x }
+            }
+            if tag == 1 {
+                let p = body
+                let limit = body + size
+                if uncompressed == 4294967295 {
+                    if p + 8 > limit { fail .Truncated { at: p } }
+                    uncompressed = u64le(cd, p)?
+                    p += 8
+                }
+                if compressed == 4294967295 {
+                    if p + 8 > limit { fail .Truncated { at: p } }
+                    compressed = u64le(cd, p)?
+                    p += 8
+                }
+                if local_offset == 4294967295 {
+                    if p + 8 > limit { fail .Truncated { at: p } }
+                    local_offset = u64le(cd, p)?
+                    p += 8
+                }
+                if disk_start == 65535 {
+                    if p + 4 > limit { fail .Truncated { at: p } }
+                    disk_start = u32le(cd, p)?
+                }
+            }
+            x = body + size
+        }
+        if disk_start != 0 {
+            fail .Unsupported { what: 4 }
+        }
+        entries.push(Entry {
+            name,
+            method,
+            flags,
+            crc32,
+            compressed_size: compressed,
+            uncompressed_size: uncompressed,
+            local_header_offset: local_offset,
+        })
+        at = end
+    }
+    entries
+}
+
+/// Convenience for a fully in-memory archive (local file already read, tests).
+pub fn parse_archive(data: [u8]) -> Archive fails { Error } {
+    let eocd = parse_eocd(data, data.len())?
+    let cd_end = checked_add(eocd.cd_offset, eocd.cd_size)?
+    if cd_end > data.len() {
+        fail .BadOffset { at: eocd.cd_offset }
+    }
+    let entries = parse_central_directory(data[eocd.cd_offset..cd_end], eocd.entries)?
+    Archive { entries, eocd }
+}
+
+/// Given an entry and the bytes starting at its local header, return
+/// (payload_offset_within_header_slice, compressed_len). The slice may be
+/// just the 30+name+extra header bytes fetched by a range transport.
+pub fn entry_payload_range(header: [u8], entry: Entry) -> (u64, u64) fails { Error } {
+    if header.len() < 30 {
+        fail .Truncated { at: 0 }
+    }
+    if u32le(header, 0)? != 67324752 {
+        fail .BadMagic { at: entry.local_header_offset }
+    }
+    let name_len = u16le(header, 26)?
+    let extra_len = u16le(header, 28)?
+    let start = 30 + name_len + extra_len
+    (start, entry.compressed_size)
+}
+
+/// Decompress one entry payload: stored (0) or raw deflate (8) via
+/// std.compress. `max_out` is a hard cap (zip-bomb guard); the result must
+/// match the central directory's uncompressed size exactly.
+pub fn decompress_entry(entry: Entry, payload: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    if payload.len() != entry.compressed_size {
+        fail .SizeMismatch { want: entry.compressed_size, got: payload.len() }
+    }
+    if entry.uncompressed_size > max_out {
+        fail .TooLarge { size: entry.uncompressed_size }
+    }
+    let out = if entry.method == 0 {
+        payload.to_vec()
+    } else if entry.method == 8 {
+        std.compress.deflate.inflate_raw(payload, max_out) catch { _ => fail .BadDeflate }
+    } else {
+        fail .Unsupported { what: entry.method }
+    }
+    if out.len() != entry.uncompressed_size {
+        fail .SizeMismatch { want: entry.uncompressed_size, got: out.len() }
+    }
+    out
+}
+
+/// Convenience: extract one entry from a fully in-memory archive.
+pub fn extract_entry(data: [u8], entry: Entry, max_out: u64) -> Vec<u8> fails { Error } {
+    let at = entry.local_header_offset
+    if at + 30 > data.len() {
+        fail .Truncated { at }
+    }
+    let (start, len) = entry_payload_range(data[at..], entry)?
+    let payload_at = checked_add(at, start)?
+    let payload_end = checked_add(payload_at, len)?
+    if payload_end > data.len() {
+        fail .Truncated { at: payload_at }
+    }
+    decompress_entry(entry, data[payload_at..payload_end], max_out)?
+}
+
+/// First entry whose name matches exactly (never substring), if any.
+pub fn find_exact(entries: Vec<Entry>, name: str) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= entries.len() {
+            break .None
+        }
+        if entries[i].name == name {
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+}

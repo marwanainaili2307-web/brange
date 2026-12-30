@@ -1,0 +1,116 @@
+namespace brange
+
+/// Exact-or-glob name matching, porting range_apk.py v2 semantics:
+/// a pattern with no glob metacharacters matches only the identical name
+/// (never a substring); `*` matches any run (including `/`), `?` one byte,
+/// `[...]` a byte class with ranges and leading `!` negation.
+pub fn is_glob(pattern: str) -> bool {
+    loop (i: u64 = 0) {
+        if i >= pattern.len() {
+            break false
+        }
+        let c = pattern.byte(i)
+        if c == 42 || c == 63 || c == 91 {
+            break true
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn class_match(pattern: str, start: u64, c: u8) -> (bool, u64) {
+    // pattern[start] == '['; returns (matched, index just past ']'),
+    // or (false, start) when the class is unterminated (literal '[').
+    let i_start = start + 1
+    let negate = i_start < pattern.len() && pattern.byte(i_start) == 33
+    let i0 = if negate { i_start + 1 } else { i_start }
+    let first = if i0 < pattern.len() && pattern.byte(i0) == 93 { i0 + 1 } else { i0 }
+    let end = loop (i: u64 = first) {
+        if i >= pattern.len() {
+            break 18446744073709551615
+        }
+        if pattern.byte(i) == 93 {
+            break i
+        }
+        continue(i + 1)
+    }
+    if end == 18446744073709551615 {
+        (false, start)
+    } else {
+        let hit = loop (i: u64 = i0) {
+            if i >= end {
+                break false
+            }
+            if i + 2 < end && pattern.byte(i + 1) == 45 {
+                if pattern.byte(i) <= c && c <= pattern.byte(i + 2) {
+                    break true
+                }
+                continue(i + 3)
+            }
+            if pattern.byte(i) == c {
+                break true
+            }
+            continue(i + 1)
+        }
+        (hit != negate, end + 1)
+    }
+}
+
+/// Glob match over bytes (names are compared bytewise; `?` is one byte).
+pub fn glob_match(pattern: str, name: str) -> bool {
+    // Iterative star-backtracking matcher: O(p*n) worst case, no recursion.
+    let state = loop (p: u64 = 0, n: u64 = 0, star_p: u64 = 18446744073709551615, star_n: u64 = 0) {
+        if n < name.len() {
+            if p < pattern.len() {
+                let pc = pattern.byte(p)
+                if pc == 42 {
+                    continue(p + 1, n, p, n)
+                } else if pc == 63 {
+                    continue(p + 1, n + 1, star_p, star_n)
+                } else if pc == 91 {
+                    let (hit, next) = class_match(pattern, p, name.byte(n))
+                    if next != p && hit {
+                        continue(next, n + 1, star_p, star_n)
+                    } else if next == p && name.byte(n) == 91 {
+                        continue(p + 1, n + 1, star_p, star_n)
+                    } else if star_p != 18446744073709551615 {
+                        continue(star_p + 1, star_n + 1, star_p, star_n + 1)
+                    } else {
+                        break false
+                    }
+                } else if pc == name.byte(n) {
+                    continue(p + 1, n + 1, star_p, star_n)
+                } else if star_p != 18446744073709551615 {
+                    continue(star_p + 1, star_n + 1, star_p, star_n + 1)
+                } else {
+                    break false
+                }
+            } else if star_p != 18446744073709551615 {
+                continue(star_p + 1, star_n + 1, star_p, star_n + 1)
+            } else {
+                break false
+            }
+        } else {
+            // Name exhausted: only trailing stars may remain.
+            let rest = loop (q: u64 = p) {
+                if q >= pattern.len() {
+                    break true
+                }
+                if pattern.byte(q) != 42 {
+                    break false
+                }
+                continue(q + 1)
+            }
+            break rest
+        }
+    }
+    state
+}
+
+/// The range_apk.py rule: exact match unless the pattern is a glob.
+pub fn name_matches(pattern: str, name: str) -> bool {
+    if is_glob(pattern) {
+        glob_match(pattern, name)
+    } else {
+        pattern == name
+    }
+}

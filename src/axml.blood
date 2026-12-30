@@ -1,0 +1,426 @@
+namespace brange
+
+/// M1 pure core: binary AndroidManifest.xml (AXML) parser over a byte slice.
+/// Header, UTF-8/UTF-16 string pools, resource-ID map, namespace and
+/// element chunks, typed attributes. No Fs/Net capability in any signature.
+@derive(Eq, Show)
+pub struct Manifest {
+    pub package: Option<str> = .None,
+    pub version_code: Option<u64> = .None,
+    pub version_name: Option<str> = .None,
+    pub min_sdk: Option<u64> = .None,
+    pub target_sdk: Option<u64> = .None,
+    pub debuggable: Option<bool> = .None,
+    pub allow_backup: Option<bool> = .None,
+    pub uses_cleartext_traffic: Option<bool> = .None,
+    pub permissions: Vec<str> = [],
+    pub exported_activities: Vec<str> = [],
+    pub exported_services: Vec<str> = [],
+    pub exported_receivers: Vec<str> = [],
+    pub exported_providers: Vec<str> = [],
+}
+
+priv struct Attr {
+    name: str,
+    raw: Option<str>,
+    data_type: u64,
+    data: u64,
+    text: Option<str>,
+}
+
+priv struct Component {
+    kind: str,
+    name: str,
+    exported: Option<bool>,
+    has_intent_filter: bool,
+}
+
+priv fn pool_get(pool: Vec<str>, idx: u64) -> Option<str> {
+    if idx == 4294967295 {
+        .None
+    } else {
+        pool.get_cloned(idx)
+    }
+}
+
+priv fn utf8_len(d: [u8], at: u64, limit: u64) -> (u64, u64) fails { Error } {
+    if at >= limit {
+        fail .Truncated { at }
+    }
+    let b0 = d[at].to_u64()
+    if b0 & 128 == 0 {
+        (b0, at + 1)
+    } else {
+        if at + 1 >= limit {
+            fail .Truncated { at }
+        }
+        (((b0 & 127) << 8) | d[at + 1].to_u64(), at + 2)
+    }
+}
+
+priv fn decode_string_pool(d: [u8], chunk: u64, chunk_size: u64) -> Vec<str> fails { Error } {
+    if chunk_size < 28 {
+        fail .Truncated { at: chunk }
+    }
+    let count = u32le(d, chunk + 8)?
+    let flags = u32le(d, chunk + 16)?
+    let strings_start = u32le(d, chunk + 20)?
+    let utf8 = flags & 256 != 0
+    if count > 1048576 {
+        fail .TooLarge { size: count }
+    }
+    if strings_start > chunk_size {
+        fail .BadOffset { at: chunk + strings_start }
+    }
+    let offsets_at = chunk + 28
+    if offsets_at + count * 4 > chunk + chunk_size {
+        fail .Truncated { at: offsets_at }
+    }
+    let pool: Vec<str> = []
+    let chunk_end = chunk + chunk_size
+    loop (i: u64 = 0) {
+        if i >= count {
+            break
+        }
+        let rel = u32le(d, offsets_at + i * 4)?
+        let at = chunk + strings_start + rel
+        if at >= chunk_end {
+            fail .BadOffset { at }
+        }
+        if utf8 {
+            let (_u16len, p1) = utf8_len(d, at, chunk_end)?
+            let (u8len, p2) = utf8_len(d, p1, chunk_end)?
+            if p2 + u8len > chunk_end {
+                fail .Truncated { at: p2 }
+            }
+            pool.push(std.text.from_utf8_lossy(d[p2..p2 + u8len]))
+        } else {
+            let w0 = u16le(d, at)?
+            let (chars, p) = if w0 & 32768 != 0 {
+                let w1 = u16le(d, at + 2)?
+                (((w0 & 32767) << 16) | w1, at + 4)
+            } else {
+                (w0, at + 2)
+            }
+            if chars > 1048576 || p + chars * 2 > chunk_end {
+                fail .Truncated { at: p }
+            }
+            let s = ""
+            let done = loop (j: u64 = 0) {
+                if j >= chars {
+                    break j
+                }
+                let w = u16le(d, p + j * 2)?
+                if w >= 55296 && w <= 56319 && j + 1 < chars {
+                    let w2 = u16le(d, p + (j + 1) * 2)?
+                    if w2 >= 56320 && w2 <= 57343 {
+                        let cp = 65536 + ((w - 55296) << 10) + (w2 - 56320)
+                        s.push_scalar(cp.to_u32())
+                        continue(j + 2)
+                    }
+                }
+                if w >= 55296 && w <= 57343 {
+                    s.push_scalar(65533)
+                } else {
+                    s.push_scalar(w.to_u32())
+                }
+                continue(j + 1)
+            }
+            let _ = done
+            pool.push(s)
+        }
+        continue(i + 1)
+    }
+    pool
+}
+
+priv fn known_attr_name(res_id: u64) -> str {
+    if res_id == 16842755 {
+        "name"
+    } else if res_id == 16842768 {
+        "exported"
+    } else if res_id == 16842767 {
+        "debuggable"
+    } else if res_id == 16843276 {
+        "minSdkVersion"
+    } else if res_id == 16843291 {
+        "versionCode"
+    } else if res_id == 16843292 {
+        "versionName"
+    } else if res_id == 16843376 {
+        "targetSdkVersion"
+    } else if res_id == 16843392 {
+        "allowBackup"
+    } else if res_id == 16844012 {
+        "usesCleartextTraffic"
+    } else {
+        ""
+    }
+}
+
+priv fn attr_str(attrs: Vec<Attr>, name: str) -> Option<str> {
+    loop (i: u64 = 0) {
+        if i >= attrs.len() {
+            break .None
+        }
+        if attrs[i].name == name {
+            if attrs[i].text is .Some(v) {
+                break .Some(v.clone())
+            }
+            if attrs[i].raw is .Some(v) {
+                break .Some(v.clone())
+            }
+            break .None
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn attr_u64(attrs: Vec<Attr>, name: str) -> Option<u64> {
+    loop (i: u64 = 0) {
+        if i >= attrs.len() {
+            break .None
+        }
+        if attrs[i].name == name {
+            let t = attrs[i].data_type
+            if t == 16 || t == 17 {
+                break .Some(attrs[i].data)
+            }
+            if attrs[i].text is .Some(v) {
+                let parsed: Option<u64> = try std.text.parse_u64(v)
+                if parsed is .Some(n) {
+                    break .Some(n)
+                }
+            }
+            break .None
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn attr_bool(attrs: Vec<Attr>, name: str) -> Option<bool> {
+    loop (i: u64 = 0) {
+        if i >= attrs.len() {
+            break .None
+        }
+        if attrs[i].name == name {
+            let t = attrs[i].data_type
+            if t == 18 {
+                break .Some(attrs[i].data != 0)
+            }
+            if attrs[i].text is .Some(v) {
+                if v == "true" {
+                    break .Some(true)
+                }
+                if v == "false" {
+                    break .Some(false)
+                }
+            }
+            break .None
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn qualify(package: Option<str>, name: str) -> str {
+    if name.len() == 0 {
+        name.clone()
+    } else if package is .Some(pkg) {
+        if name.byte(0) == 46 {
+            let out = pkg.clone()
+            out.push(name)
+            move out
+        } else if name.contains(".") {
+            name.clone()
+        } else {
+            let out = pkg.clone()
+            out.push(".")
+            out.push(name)
+            move out
+        }
+    } else {
+        name.clone()
+    }
+}
+
+priv fn is_component(kind: str) -> bool {
+    kind == "activity" || kind == "activity-alias" || kind == "service" || kind == "receiver" || kind == "provider"
+}
+
+/// Parse a binary AndroidManifest.xml into the structured summary.
+/// Unknown chunks are skipped by size; every offset/length is bounds-checked
+/// so truncated or corrupted input fails with Error, never a panic.
+pub fn parse_manifest(d: [u8]) -> Manifest fails { Error } {
+    if d.len() < 8 {
+        fail .Truncated { at: 0 }
+    }
+    if u16le(d, 0)? != 3 {
+        fail .BadMagic { at: 0 }
+    }
+    let header_size = u16le(d, 2)?
+    let file_size = u32le(d, 4)?
+    if header_size < 8 || file_size > d.len() || file_size < header_size {
+        fail .BadOffset { at: 0 }
+    }
+    let m = Manifest {}
+    let pool: Vec<str> = []
+    let res_map: Vec<u64> = []
+    let stack: Vec<Component> = []
+    let at = header_size
+    loop {
+        if at + 8 > file_size {
+            break
+        }
+        let chunk_type = u16le(d, at)?
+        let chunk_header = u16le(d, at + 2)?
+        let chunk_size = u32le(d, at + 4)?
+        if chunk_size < 8 || chunk_header < 8 || chunk_header > chunk_size {
+            fail .BadOffset { at }
+        }
+        if at + chunk_size > file_size {
+            fail .Truncated { at }
+        }
+        if chunk_type == 1 {
+            let decoded = decode_string_pool(d, at, chunk_size)?
+            pool.clear()
+            for s in move decoded {
+                pool.push(move s)
+            }
+        } else if chunk_type == 384 {
+            res_map.clear()
+            let n = (chunk_size - chunk_header) / 4
+            loop (i: u64 = 0) {
+                if i >= n {
+                    break
+                }
+                res_map.push(u32le(d, at + chunk_header + i * 4)?)
+                continue(i + 1)
+            }
+        } else if chunk_type == 258 {
+            // Start element.
+            if chunk_size < 36 {
+                fail .Truncated { at }
+            }
+            let name_idx = u32le(d, at + 20)?
+            let element = pool_get(pool, name_idx) ?? ""
+            let attr_start = u16le(d, at + 24)?
+            let attr_size = u16le(d, at + 26)?
+            let attr_count = u16le(d, at + 28)?
+            if attr_size < 20 {
+                fail .BadOffset { at }
+            }
+            let attrs_at = at + 16 + attr_start
+            if attrs_at + attr_count * attr_size > at + chunk_size {
+                fail .Truncated { at: attrs_at }
+            }
+            let attrs: Vec<Attr> = []
+            loop (i: u64 = 0) {
+                if i >= attr_count {
+                    break
+                }
+                let a = attrs_at + i * attr_size
+                let a_name_idx = u32le(d, a + 4)?
+                let a_name = pool_get(pool, a_name_idx) ?? ""
+                if a_name.len() == 0 && a_name_idx < res_map.len() {
+                    a_name = known_attr_name(res_map[a_name_idx])
+                }
+                let raw_idx = u32le(d, a + 8)?
+                let data_type = d[a + 15].to_u64()
+                let data = u32le(d, a + 16)?
+                let text: Option<str> = if data_type == 3 {
+                    pool_get(pool, data)
+                } else {
+                    .None
+                }
+                attrs.push(Attr {
+                    name: a_name,
+                    raw: pool_get(pool, raw_idx),
+                    data_type,
+                    data,
+                    text,
+                })
+                continue(i + 1)
+            }
+            if element == "manifest" {
+                m.package = attr_str(attrs, "package")
+                m.version_code = attr_u64(attrs, "versionCode")
+                let vn = attr_str(attrs, "versionName")
+                if vn is .Some(v) {
+                    m.version_name = .Some(v)
+                } else if attr_u64(attrs, "versionName") is .Some(n) {
+                    let s = ""
+                    s.push_u64(n)
+                    m.version_name = .Some(s)
+                }
+            } else if element == "uses-sdk" {
+                m.min_sdk = attr_u64(attrs, "minSdkVersion")
+                m.target_sdk = attr_u64(attrs, "targetSdkVersion")
+            } else if element == "application" {
+                m.debuggable = attr_bool(attrs, "debuggable")
+                m.allow_backup = attr_bool(attrs, "allowBackup")
+                m.uses_cleartext_traffic = attr_bool(attrs, "usesCleartextTraffic")
+            } else if element == "uses-permission" || element == "uses-permission-sdk-23" {
+                if attr_str(attrs, "name") is .Some(p) {
+                    if !m.permissions.contains(p) {
+                        m.permissions.push(p)
+                    }
+                }
+            } else if element == "intent-filter" {
+                if stack.len() > 0 {
+                    let top = stack.len() - 1
+                    let c = stack[top]
+                    stack.items.set(top, Component {
+                        kind: c.kind.clone(),
+                        name: c.name.clone(),
+                        exported: c.exported,
+                        has_intent_filter: true,
+                    })
+                }
+            }
+            if is_component(element) {
+                stack.push(Component {
+                    kind: element,
+                    name: attr_str(attrs, "name") ?? "",
+                    exported: attr_bool(attrs, "exported"),
+                    has_intent_filter: false,
+                })
+            }
+        } else if chunk_type == 259 {
+            // End element.
+            if chunk_size < 24 {
+                fail .Truncated { at }
+            }
+            let name_idx = u32le(d, at + 20)?
+            let element = pool_get(pool, name_idx) ?? ""
+            if is_component(element) && stack.len() > 0 {
+                let top = stack.len() - 1
+                if stack[top].kind == element {
+                    let c = stack.pop() catch { std.NotFound { .. } => Component { kind: "", name: "", exported: .None, has_intent_filter: false } }
+                    let exported = if c.exported is .Some(v) {
+                        v
+                    } else if c.has_intent_filter {
+                        true
+                    } else if c.kind == "provider" {
+                        if m.target_sdk is .Some(t) { t < 17 } else { false }
+                    } else {
+                        false
+                    }
+                    if exported && c.name.len() > 0 {
+                        let full = qualify(m.package, c.name)
+                        if c.kind == "activity" || c.kind == "activity-alias" {
+                            m.exported_activities.push(full)
+                        } else if c.kind == "service" {
+                            m.exported_services.push(full)
+                        } else if c.kind == "receiver" {
+                            m.exported_receivers.push(full)
+                        } else {
+                            m.exported_providers.push(full)
+                        }
+                    }
+                }
+            }
+        }
+        at += chunk_size
+    }
+    m
+}

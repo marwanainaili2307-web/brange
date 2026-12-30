@@ -1,0 +1,469 @@
+namespace brange
+
+priv fn put16(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u16_le(v.to_u16())
+}
+
+priv fn put32(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u32_le(v.to_u32())
+}
+
+priv fn put64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v)
+}
+
+priv struct Spec {
+    name: str,
+    method: u64,
+    payload: Vec<u8>,
+    plain_len: u64,
+}
+
+priv fn build_zip() -> Vec<u8> {
+    let manifest_plain = std.bytes.of_str("fake-axml-bytes-for-zip-test")
+    let dex_plain = std.bytes.of_str("dex\n035\0payload")
+    let specs: Vec<Spec> = [
+        Spec { name: "AndroidManifest.xml", method: 8, payload: std.compress.deflate.deflate(manifest_plain), plain_len: manifest_plain.len() },
+        Spec { name: "classes.dex", method: 0, payload: dex_plain.clone(), plain_len: dex_plain.len() },
+        Spec { name: "res/layout/main.xml", method: 8, payload: std.compress.deflate.deflate(std.bytes.of_str("<LinearLayout/>")), plain_len: 15 },
+    ]
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = []
+    for spec in specs {
+        offsets.push(out.len())
+        put32(mut out, 67324752)
+        put16(mut out, 20)
+        put16(mut out, 2048)
+        put16(mut out, spec.method)
+        put16(mut out, 0)
+        put16(mut out, 0)
+        put32(mut out, 0)
+        put32(mut out, spec.payload.len())
+        put32(mut out, spec.plain_len)
+        put16(mut out, spec.name.len())
+        put16(mut out, 0)
+        out.push_str(spec.name)
+        out.push_bytes(spec.payload)
+    }
+    let cd_at = out.len()
+    loop (i: u64 = 0) {
+        if i >= specs.len() {
+            break
+        }
+        let spec = specs[i]
+        put32(mut out, 33639248)
+        put16(mut out, 20)
+        put16(mut out, 20)
+        put16(mut out, 2048)
+        put16(mut out, spec.method)
+        put16(mut out, 0)
+        put16(mut out, 0)
+        put32(mut out, 0)
+        put32(mut out, spec.payload.len())
+        put32(mut out, spec.plain_len)
+        put16(mut out, spec.name.len())
+        put16(mut out, 0)
+        put16(mut out, 0)
+        put16(mut out, 0)
+        put16(mut out, 0)
+        put32(mut out, 0)
+        put32(mut out, offsets[i])
+        out.push_str(spec.name)
+        continue(i + 1)
+    }
+    let cd_size = out.len() - cd_at
+    // Comment embeds EOCD signature bytes; scanner must skip the fake.
+    let comment = std.bytes.of_str("note PK\x05\x06 fake")
+    put32(mut out, 101010256)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put16(mut out, specs.len())
+    put16(mut out, specs.len())
+    put32(mut out, cd_size)
+    put32(mut out, cd_at)
+    put16(mut out, comment.len())
+    out.push_bytes(comment)
+    out.into_vec()
+}
+
+priv fn build_zip64() -> Vec<u8> {
+    let plain = std.bytes.of_str("zip64-entry")
+    let out = std.bytes.Bytes.new()
+    put32(mut out, 67324752)
+    put16(mut out, 45)
+    put16(mut out, 2048)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put32(mut out, 0)
+    put32(mut out, 4294967295)
+    put32(mut out, 4294967295)
+    put16(mut out, 5)
+    put16(mut out, 20)
+    out.push_str("a.txt")
+    put16(mut out, 1)
+    put16(mut out, 16)
+    put64(mut out, plain.len())
+    put64(mut out, plain.len())
+    out.push_bytes(plain)
+    let cd_at = out.len()
+    put32(mut out, 33639248)
+    put16(mut out, 45)
+    put16(mut out, 45)
+    put16(mut out, 2048)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put32(mut out, 0)
+    put32(mut out, 4294967295)
+    put32(mut out, 4294967295)
+    put16(mut out, 5)
+    put16(mut out, 28)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put32(mut out, 0)
+    put32(mut out, 4294967295)
+    out.push_str("a.txt")
+    put16(mut out, 1)
+    put16(mut out, 24)
+    put64(mut out, plain.len())
+    put64(mut out, plain.len())
+    put64(mut out, 0)
+    let cd_size = out.len() - cd_at
+    let rec_at = out.len()
+    put32(mut out, 101075792)
+    put64(mut out, 44)
+    put16(mut out, 45)
+    put16(mut out, 45)
+    put32(mut out, 0)
+    put32(mut out, 0)
+    put64(mut out, 1)
+    put64(mut out, 1)
+    put64(mut out, cd_size)
+    put64(mut out, cd_at)
+    put32(mut out, 117853008)
+    put32(mut out, 0)
+    put64(mut out, rec_at)
+    put32(mut out, 1)
+    put32(mut out, 101010256)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put16(mut out, 65535)
+    put16(mut out, 65535)
+    put32(mut out, 4294967295)
+    put32(mut out, 4294967295)
+    put16(mut out, 0)
+    out.into_vec()
+}
+
+test "zip list, exact find, stored and deflate extract" {
+    let data = build_zip()
+    let archive = parse_archive(data)?
+    assert archive.entries.len() == 3
+    assert archive.entries[0].name == "AndroidManifest.xml"
+    assert archive.entries[1].method == 0
+    assert find_exact(archive.entries, "classes.dex") == .Some(1)
+    assert find_exact(archive.entries, "classes") == .None
+    assert find_exact(archive.entries, "dex") == .None
+    let manifest = extract_entry(data, archive.entries[0], 1048576)?
+    assert std.text.from_utf8_lossy(manifest) == "fake-axml-bytes-for-zip-test"
+    let dex = extract_entry(data, archive.entries[1], 1048576)?
+    assert dex.len() == archive.entries[1].uncompressed_size
+    // Cap below uncompressed size must fail, not truncate.
+    let capped: Option<Vec<u8>> = try extract_entry(data, archive.entries[0], 4)
+    assert capped == .None
+}
+
+test "zip64 eocd, locator, and entry extra field" {
+    let data = build_zip64()
+    let archive = parse_archive(data)?
+    assert archive.eocd.zip64
+    assert archive.entries.len() == 1
+    assert archive.entries[0].name == "a.txt"
+    assert archive.entries[0].uncompressed_size == 11
+    assert archive.entries[0].local_header_offset == 0
+    let body = extract_entry(data, archive.entries[0], 1048576)?
+    assert std.text.from_utf8_lossy(body) == "zip64-entry"
+    // Tail without the ZIP64 record: exact NeedRange for a range transport.
+    let tail = data[data.len() - 42..]
+    let short: Option<Eocd> = try parse_eocd(tail, data.len())
+    assert short == .None
+}
+
+test "glob is exact-or-glob, never substring" {
+    assert name_matches("classes.dex", "classes.dex")
+    assert !name_matches("classes", "classes.dex")
+    assert !name_matches("dex", "classes.dex")
+    assert name_matches("*.dex", "classes.dex")
+    assert name_matches("res/*", "res/layout/main.xml")
+    assert name_matches("classes.de?", "classes.dex")
+    assert name_matches("classes.[d]ex", "classes.dex")
+    assert name_matches("classes.[!a]ex", "classes.dex")
+    assert !name_matches("*.dex", "classes.dex.bak")
+    assert !name_matches("res/*", "assets/res/x")
+    assert glob_match("*", "")
+    assert !glob_match("?", "")
+}
+
+priv struct TAttr {
+    name: str,
+    raw: str,
+    data_type: u64,
+    data: u64,
+}
+
+priv fn idx_of(strings: Vec<str>, want: str) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= strings.len() {
+            break 4294967295
+        }
+        if strings[i] == want {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn build_axml(utf8_pool: bool) -> Vec<u8> {
+    let strings: Vec<str> = [
+        "manifest", "package", "com.example.brange", "versionCode", "versionName", "1.2.3",
+        "uses-sdk", "minSdkVersion", "targetSdkVersion",
+        "uses-permission", "name", "android.permission.INTERNET", "android.permission.CAMERA",
+        "application", "debuggable", "allowBackup", "usesCleartextTraffic",
+        "activity", ".MainActivity", "exported", ".HiddenActivity",
+        "service", ".SyncService", "intent-filter",
+        "receiver", ".BootReceiver", "provider", ".DataProvider",
+        "android", "http://schemas.android.com/apk/res/android",
+    ]
+    let body = std.bytes.Bytes.new()
+    // String pool chunk.
+    let pool_data = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = []
+    for s in strings {
+        offsets.push(pool_data.len())
+        if utf8_pool {
+            pool_data.push_byte(s.len().to_u8())
+            pool_data.push_byte(s.len().to_u8())
+            pool_data.push_str(s)
+            pool_data.push_byte(0)
+        } else {
+            put16(mut pool_data, s.len())
+            loop (i: u64 = 0) {
+                if i >= s.len() {
+                    break
+                }
+                put16(mut pool_data, s.byte(i).to_u64())
+                continue(i + 1)
+            }
+            put16(mut pool_data, 0)
+        }
+    }
+    loop {
+        if pool_data.len() % 4 == 0 {
+            break
+        }
+        pool_data.push_byte(0)
+    }
+    let strings_start = 28 + strings.len() * 4
+    put16(mut body, 1)
+    put16(mut body, 28)
+    put32(mut body, strings_start + pool_data.len())
+    put32(mut body, strings.len())
+    put32(mut body, 0)
+    put32(mut body, if utf8_pool { 256 } else { 0 })
+    put32(mut body, strings_start)
+    put32(mut body, 0)
+    for off in offsets {
+        put32(mut body, off)
+    }
+    body.push_bytes(pool_data)
+    // Resource map chunk (ids parallel to pool; only name/exported set).
+    put16(mut body, 384)
+    put16(mut body, 8)
+    put32(mut body, 8 + strings.len() * 4)
+    for s in strings {
+        put32(mut body, if s == "name" { 16842755 } else if s == "exported" { 16842768 } else { 0 })
+    }
+    // Start namespace.
+    put16(mut body, 256)
+    put16(mut body, 16)
+    put32(mut body, 24)
+    put32(mut body, 0)
+    put32(mut body, 4294967295)
+    put32(mut body, idx_of(strings, "android"))
+    put32(mut body, idx_of(strings, "http://schemas.android.com/apk/res/android"))
+    // Elements are appended by helper closures via explicit calls below.
+    append_element(mut body, strings, "manifest", [
+        TAttr { name: "package", raw: "com.example.brange", data_type: 3, data: idx_of(strings, "com.example.brange") },
+        TAttr { name: "versionCode", raw: "", data_type: 16, data: 42 },
+        TAttr { name: "versionName", raw: "1.2.3", data_type: 3, data: idx_of(strings, "1.2.3") },
+    ])
+    append_element(mut body, strings, "uses-sdk", [
+        TAttr { name: "minSdkVersion", raw: "", data_type: 16, data: 24 },
+        TAttr { name: "targetSdkVersion", raw: "", data_type: 16, data: 34 },
+    ])
+    append_end(mut body, strings, "uses-sdk")
+    append_element(mut body, strings, "uses-permission", [
+        TAttr { name: "name", raw: "android.permission.INTERNET", data_type: 3, data: idx_of(strings, "android.permission.INTERNET") },
+    ])
+    append_end(mut body, strings, "uses-permission")
+    append_element(mut body, strings, "uses-permission", [
+        TAttr { name: "name", raw: "android.permission.CAMERA", data_type: 3, data: idx_of(strings, "android.permission.CAMERA") },
+    ])
+    append_end(mut body, strings, "uses-permission")
+    append_element(mut body, strings, "application", [
+        TAttr { name: "debuggable", raw: "", data_type: 18, data: 4294967295 },
+        TAttr { name: "allowBackup", raw: "", data_type: 18, data: 0 },
+        TAttr { name: "usesCleartextTraffic", raw: "", data_type: 18, data: 4294967295 },
+    ])
+    append_element(mut body, strings, "activity", [
+        TAttr { name: "name", raw: ".MainActivity", data_type: 3, data: idx_of(strings, ".MainActivity") },
+        TAttr { name: "exported", raw: "", data_type: 18, data: 4294967295 },
+    ])
+    append_end(mut body, strings, "activity")
+    append_element(mut body, strings, "activity", [
+        TAttr { name: "name", raw: ".HiddenActivity", data_type: 3, data: idx_of(strings, ".HiddenActivity") },
+        TAttr { name: "exported", raw: "", data_type: 18, data: 0 },
+    ])
+    append_end(mut body, strings, "activity")
+    append_element(mut body, strings, "service", [
+        TAttr { name: "name", raw: ".SyncService", data_type: 3, data: idx_of(strings, ".SyncService") },
+    ])
+    append_element(mut body, strings, "intent-filter", [])
+    append_end(mut body, strings, "intent-filter")
+    append_end(mut body, strings, "service")
+    append_element(mut body, strings, "receiver", [
+        TAttr { name: "name", raw: ".BootReceiver", data_type: 3, data: idx_of(strings, ".BootReceiver") },
+        TAttr { name: "exported", raw: "", data_type: 18, data: 4294967295 },
+    ])
+    append_end(mut body, strings, "receiver")
+    append_element(mut body, strings, "provider", [
+        TAttr { name: "name", raw: ".DataProvider", data_type: 3, data: idx_of(strings, ".DataProvider") },
+        TAttr { name: "exported", raw: "", data_type: 18, data: 0 },
+    ])
+    append_end(mut body, strings, "provider")
+    append_end(mut body, strings, "application")
+    append_end(mut body, strings, "manifest")
+    // End namespace.
+    put16(mut body, 257)
+    put16(mut body, 16)
+    put32(mut body, 24)
+    put32(mut body, 0)
+    put32(mut body, 4294967295)
+    put32(mut body, idx_of(strings, "android"))
+    put32(mut body, idx_of(strings, "http://schemas.android.com/apk/res/android"))
+    let out = std.bytes.Bytes.new()
+    put16(mut out, 3)
+    put16(mut out, 8)
+    put32(mut out, 8 + body.len())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn append_element(mut body: std.bytes.Bytes, strings: Vec<str>, element: str, attrs: Vec<TAttr>) {
+    put16(mut body, 258)
+    put16(mut body, 16)
+    put32(mut body, 36 + attrs.len() * 20)
+    put32(mut body, 0)
+    put32(mut body, 4294967295)
+    put32(mut body, 4294967295)
+    put32(mut body, idx_of(strings, element))
+    put16(mut body, 20)
+    put16(mut body, 20)
+    put16(mut body, attrs.len())
+    put16(mut body, 0)
+    put16(mut body, 0)
+    put16(mut body, 0)
+    for attr in attrs {
+        put32(mut body, 4294967295)
+        put32(mut body, idx_of(strings, attr.name))
+        put32(mut body, if attr.raw.len() == 0 { 4294967295 } else { idx_of(strings, attr.raw) })
+        put16(mut body, 8)
+        body.push_byte(0)
+        body.push_byte(attr.data_type.to_u8())
+        put32(mut body, attr.data)
+    }
+}
+
+priv fn append_end(mut body: std.bytes.Bytes, strings: Vec<str>, element: str) {
+    put16(mut body, 259)
+    put16(mut body, 16)
+    put32(mut body, 24)
+    put32(mut body, 0)
+    put32(mut body, 4294967295)
+    put32(mut body, 4294967295)
+    put32(mut body, idx_of(strings, element))
+}
+
+priv fn check_manifest(m: Manifest) {
+    assert m.package == .Some("com.example.brange")
+    assert m.version_code == .Some(42)
+    assert m.version_name == .Some("1.2.3")
+    assert m.min_sdk == .Some(24)
+    assert m.target_sdk == .Some(34)
+    assert m.debuggable == .Some(true)
+    assert m.allow_backup == .Some(false)
+    assert m.uses_cleartext_traffic == .Some(true)
+    assert m.permissions.len() == 2
+    assert m.permissions[0] == "android.permission.INTERNET"
+    assert m.exported_activities.len() == 1
+    assert m.exported_activities[0] == "com.example.brange.MainActivity"
+    assert m.exported_services.len() == 1
+    assert m.exported_services[0] == "com.example.brange.SyncService"
+    assert m.exported_receivers.len() == 1
+    assert m.exported_providers.len() == 0
+}
+
+test "axml utf8 string pool manifest summary" {
+    check_manifest(parse_manifest(build_axml(true))?)
+}
+
+test "axml utf16 string pool manifest summary" {
+    check_manifest(parse_manifest(build_axml(false))?)
+}
+
+test "fuzz zip truncated and corrupted never panics" (seed: u64, mut t: std.Tape) {
+    let base = build_zip()
+    let cut = t.pick(base.len() + 1)
+    let truncated: Option<Archive> = try parse_archive(base[0..cut])
+    let _ = truncated
+    let corrupted = base.clone()
+    let at = t.pick(corrupted.len())
+    corrupted.items.set(at, (corrupted[at].to_u64() ^ t.pick(256)).to_u8())
+    let parsed: Option<Archive> = try parse_archive(corrupted)
+    if parsed is .Some(archive) {
+        for entry in archive.entries {
+            let body: Option<Vec<u8>> = try extract_entry(corrupted, entry, 1048576)
+            let _ = body
+        }
+    }
+    let random = t.bytes(512)
+    let junk: Option<Archive> = try parse_archive(random)
+    let _ = junk
+    assert cut <= base.len()
+}
+
+test "fuzz axml truncated and corrupted never panics" (seed: u64, mut t: std.Tape) {
+    let base = build_axml(t.bool())
+    let cut = t.pick(base.len() + 1)
+    let truncated: Option<Manifest> = try parse_manifest(base[0..cut])
+    let _ = truncated
+    let corrupted = base.clone()
+    let at = t.pick(corrupted.len())
+    corrupted.items.set(at, (corrupted[at].to_u64() ^ t.pick(256)).to_u8())
+    let parsed: Option<Manifest> = try parse_manifest(corrupted)
+    let _ = parsed
+    let random = t.bytes(512)
+    let junk: Option<Manifest> = try parse_manifest(random)
+    let _ = junk
+    assert cut <= base.len()
+}
+
+test "fuzz zip64 truncated never panics" (seed: u64, mut t: std.Tape) {
+    let base = build_zip64()
+    let cut = t.pick(base.len() + 1)
+    let truncated: Option<Archive> = try parse_archive(base[0..cut])
+    let _ = truncated
+    assert cut <= base.len()
+}

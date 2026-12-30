@@ -1,0 +1,65 @@
+# brange M1 proof — 2026-12-30T22:40:50Z
+$ uname -m; clang --version | head -1; wasm-ld --version | head -1; blood --version
+x86_64
+Ubuntu clang version 23.1.8 (++20261201074025+07d1eed783f3-1~exp1~20261201194036.104)
+Ubuntu LLD 23.1.8
+blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)
+
+$ blood check
+ok: check
+
+$ blood test
+query-v2 test scope=workspace
+brange.fuzz axml truncated and corrupted never panics (depth 0, Direct) vm
+  pass cases=8
+brange.fuzz zip truncated and corrupted never panics (depth 0, Direct) vm
+  pass cases=8
+brange.fuzz zip64 truncated never panics (depth 0, Direct) vm
+  pass cases=8
+ok listed=0 picked=8 executed=0 passed=8 failed=0 skipped=0 refused=0 cached=8
+
+$ blood test -k fuzz --seeds 0:64
+query-v2 test scope=declarations
+brange.fuzz axml truncated and corrupted never panics (depth 0, Direct) vm
+  pass cases=64
+brange.fuzz zip truncated and corrupted never panics (depth 0, Direct) vm
+  pass cases=64
+brange.fuzz zip64 truncated never panics (depth 0, Direct) vm
+  pass cases=64
+ok listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0
+
+$ blood lint
+ok: 0 lint findings
+
+$ grep -rn Unsafe src/ lib.blood
+grep_exit=1 (1 = zero hits)
+
+$ grep -rn 'needs' src/zip.blood src/axml.blood src/glob.blood
+grep_exit=1 (1 = zero capability rows in core)
+
+Real APK proof harness: /tmp copy of this package + src/main.blood (Fs/Stdio only in harness, not shipped)
+$ blood run brange.main -- Djezzy-3.0.11.apk (13M, local)
+entries=644 zip64=false cd_offset=12713984 cd_size=63840
+manifest_entry method=8 compressed=6752 uncompressed=35120 local_offset=0
+package=com.djezzy.internet
+versionCode=40087 versionName=3.0.11
+minSdk=24 targetSdk=36
+debuggable=- allowBackup=false usesCleartextTraffic=-
+permissions[22]=android.permission.INTERNET,android.permission.READ_CONTACTS,android.permission.POST_NOTIFICATIONS,android.permission.ACTIVITY_RECOGNITION,android.permission.CAMERA,android.permission.ACCESS_FINE_LOCATION,android.permission.ACCESS_COARSE_LOCATION,com.google.android.gms.permission.AD_ID,android.permission.RECORD_AUDIO,android.permission.WRITE_EXTERNAL_STORAGE,android.permission.READ_EXTERNAL_STORAGE,android.permission.ACCESS_NETWORK_STATE,android.permission.READ_PHONE_STATE,android.permission.WAKE_LOCK,android.permission.USE_BIOMETRIC,android.permission.USE_FINGERPRINT,android.permission.VIBRATE,com.google.android.c2dm.permission.RECEIVE,com.google.android.finsky.permission.BIND_GET_INSTALL_REFERRER_SERVICE,android.permission.ACCESS_ADSERVICES_ATTRIBUTION,android.permission.ACCESS_ADSERVICES_AD_ID,com.djezzy.internet.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION
+exported_activities[1]=com.djezzy.internet.MainActivity
+exported_services[1]=com.google.android.gms.auth.api.signin.RevocationBoundService
+exported_receivers[3]=io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingReceiver,com.google.firebase.iid.FirebaseInstanceIdReceiver,androidx.profileinstaller.ProfileInstallReceiver
+exported_providers[0]=
+
+$ blood run brange.main -- config.arm64_v8a.apk (26M, local)
+entries=10 zip64=false cd_offset=26492928 cd_size=732
+manifest_entry method=8 compressed=463 uncompressed=1036 local_offset=0
+package=com.djezzy.internet
+versionCode=40087 versionName=-
+minSdk=- targetSdk=-
+debuggable=- allowBackup=- usesCleartextTraffic=-
+permissions[0]=
+exported_activities[0]=
+exported_services[0]=
+exported_receivers[0]=
+exported_providers[0]=

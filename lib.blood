@@ -1,0 +1,6 @@
+namespace brange
+
+/// brange: zero-download APK / ZIP / AXML inspector in Blood.
+/// M1 is the pure zero-capability core in src/ (zip, axml, glob):
+/// byte slices in, structured values out, no Fs/Net in any signature.
+pub const VERSION: str = "0.1.0-m1"
