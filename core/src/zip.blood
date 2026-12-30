@@ -1,4 +1,4 @@
-namespace brange
+namespace brange_core
 
 /// M1 pure core: ZIP central-directory parsing over byte slices.
 /// No Fs/Net capability appears in any signature in this file.
@@ -12,6 +12,7 @@ pub enum Error {
     BadDeflate,
     SizeMismatch { want: u64, got: u64 },
     NeedRange { offset: u64, len: u64 },
+    CrcMismatch { want: u64, got: u64 },
 }
 
 @derive(Eq, Show)
@@ -156,6 +157,33 @@ pub fn parse_eocd(tail: [u8], file_size: u64) -> Eocd fails { Error } {
     }
 }
 
+
+/// Parse a ZIP64 end-of-central-directory record fetched via NeedRange.
+/// `rec` is the 56-byte fixed record; `eocd_offset` is the logical offset
+/// of the plain EOCD that pointed here.
+pub fn parse_zip64_record(rec: [u8], eocd_offset: u64) -> Eocd fails { Error } {
+    if rec.len() < 56 {
+        fail .Truncated { at: 0 }
+    }
+    if u32le(rec, 0)? != 101075792 {
+        fail .BadMagic { at: 0 }
+    }
+    if u64le(rec, 4)? < 44 {
+        fail .Truncated { at: 0 }
+    }
+    if u32le(rec, 16)? != 0 || u32le(rec, 20)? != 0 {
+        fail .Unsupported { what: 3 }
+    }
+    Eocd {
+        entries: u64le(rec, 32)?,
+        cd_size: u64le(rec, 40)?,
+        cd_offset: u64le(rec, 48)?,
+        eocd_offset,
+        zip64: true,
+        comment_len: 0,
+    }
+}
+
 /// Parse central-directory bytes `cd` (exactly the cd_size range) into entries.
 /// ZIP64 extra field (0x0001) supplies sentinel sizes/offsets in spec order:
 /// uncompressed, compressed, local-header offset, disk -- each present only
@@ -274,7 +302,7 @@ pub fn entry_payload_range(header: [u8], entry: Entry) -> (u64, u64) fails { Err
 
 /// Decompress one entry payload: stored (0) or raw deflate (8) via
 /// std.compress. `max_out` is a hard cap (zip-bomb guard); the result must
-/// match the central directory's uncompressed size exactly.
+/// match the central directory's uncompressed size and CRC32 exactly.
 pub fn decompress_entry(entry: Entry, payload: [u8], max_out: u64) -> Vec<u8> fails { Error } {
     if payload.len() != entry.compressed_size {
         fail .SizeMismatch { want: entry.compressed_size, got: payload.len() }
@@ -291,6 +319,10 @@ pub fn decompress_entry(entry: Entry, payload: [u8], max_out: u64) -> Vec<u8> fa
     }
     if out.len() != entry.uncompressed_size {
         fail .SizeMismatch { want: entry.uncompressed_size, got: out.len() }
+    }
+    let got_crc = std.hash.crc32(out).to_u64()
+    if got_crc != entry.crc32 {
+        fail .CrcMismatch { want: entry.crc32, got: got_crc }
     }
     out
 }

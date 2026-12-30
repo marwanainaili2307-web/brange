@@ -1,0 +1,269 @@
+namespace brange
+
+/// M2 transport: ByteRangeSource service + local-file and HTTP-Range layers.
+/// Stats.requests counts transport requests (read_range calls for local/mock;
+/// HEAD + redirect hops + range GETs for HTTP). Stats.bytes_fetched counts
+/// response/file body bytes actually transferred.
+@derive(Eq, Show)
+pub enum SourceError {
+    Io,
+    HttpStatus { status: u64 },
+    RangeIgnored { status: u64 },
+    TooManyRedirects,
+    BadResponse { what: u64 },
+    ShortRead { want: u64, got: u64 },
+    ClientFailed { status: u64, detail: str },
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub requests: u64 = 0,
+    pub bytes_fetched: u64 = 0,
+}
+
+pub service ByteRangeSource {
+    fn size() -> u64 fails { SourceError };
+    fn read_range(offset: u64, len: u64) -> std.bytes.Bytes fails { SourceError };
+    fn stats() -> Stats;
+}
+
+priv fn bump(counter: std.sync.Atomic<u64>, by: u64) {
+    let _ = counter.fetch_add(by, std.sync.Ordering.SeqCst)
+}
+
+priv fn read_counter(counter: std.sync.Atomic<u64>) -> u64 {
+    counter.load(std.sync.Ordering.SeqCst)
+}
+
+/// Local file via std.sys.Fs open + read_at (seek/read), one fd per range.
+pub layer ByteRangeSource.LocalFile(move path: str): ByteRangeSource needs { std.sys.Fs } {
+    let requests: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let fetched: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn size() -> u64 fails { SourceError } {
+        let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail .Io }
+        info.len
+    }
+    fn read_range(offset: u64, len: u64) -> std.bytes.Bytes fails { SourceError } {
+        bump(requests, 1)
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { std.sys.IoError { .. } => fail .Io }
+        defer std.sys.Fs.close_quiet(move fd)
+        let out = std.bytes.Bytes.with_capacity(len)
+        let got = std.sys.Fs.read_at(fd, offset, len, mut out) catch { std.sys.IoError { .. } => fail .Io }
+        bump(fetched, got)
+        if got != len {
+            fail .ShortRead { want: len, got }
+        }
+        move out
+    }
+    fn stats() -> Stats {
+        Stats { requests: read_counter(requests), bytes_fetched: read_counter(fetched) }
+    }
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.text.parse_u64(text.trim())
+    parsed
+}
+
+priv fn content_range_total(value: str) -> Option<u64> {
+    // "bytes 0-0/12345" -> 12345 ; "bytes 0-0/*" -> None
+    let slash = value.find("/") catch { std.NotFound { .. } => return .None }
+    parse_u64_text(value[slash + 1..])
+}
+
+priv fn content_range_start(value: str) -> Option<u64> {
+    // "bytes 100-199/12345" -> 100
+    let trimmed = value.trim()
+    if !trimmed.starts_with("bytes ") {
+        return .None
+    }
+    let rest = trimmed[6..]
+    let dash = rest.find("-") catch { std.NotFound { .. } => return .None }
+    parse_u64_text(rest[0..dash])
+}
+
+priv fn resolve_location(current: str, location: str) -> str {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        location.clone()
+    } else if location.starts_with("/") {
+        let scheme_end = current.find("://") catch { std.NotFound { .. } => return location.clone() }
+        let host_start = scheme_end + 3
+        let path_start = current.find_from("/", host_start) catch { std.NotFound { .. } => current.len() }
+        let out = current[0..path_start].clone()
+        out.push(location)
+        move out
+    } else {
+        let last_slash = loop (i: u64 = current.len()) {
+            if i == 0 {
+                break 0
+            }
+            if current.byte(i - 1) == 47 {
+                break i
+            }
+            continue(i - 1)
+        }
+        let out = current[0..last_slash].clone()
+        out.push(location)
+        move out
+    }
+}
+
+priv struct HttpState {
+    url: std.sync.Mutex<str>,
+    total: std.sync.Atomic<u64>,
+    requests: std.sync.Atomic<u64>,
+    fetched: std.sync.Atomic<u64>,
+}
+
+/// One HTTP request with manual redirect following (max 5 hops), re-sending
+/// Range on every hop. Counts every hop in state.requests and every body
+/// byte in state.fetched.
+priv fn http_request(state: HttpState, method: http.Method, range: Option<(u64, u64)>, max_body: u64) -> http.ClientResponse needs { http.Client } fails { SourceError } {
+    let start_url = state.url.with { mut u => u.clone() }
+    let outcome = loop (url: str = start_url, hops: u64 = 0) {
+        let req0 = http.ClientRequest.new(method, url)
+        let req1 = if range is .Some(r) {
+            let value = "bytes="
+            value.push_u64(r.0)
+            value.push("-")
+            value.push_u64(r.1)
+            req0.with_header("Range", value) catch { _ => fail .BadResponse { what: 1 } }
+        } else {
+            move req0
+        }
+        let req = req1.with_max_response_bytes(max_body)
+        bump(state.requests, 1)
+        let result = try http.Client.execute(req)
+        let response = match move result {
+            .Ok(resp) => resp,
+            .Err(err) => {
+                let status = (http.ClientError.status(err) ?? 0).to_u64()
+                if range is .Some(_) && err is .Response { kind: .BodyTooLarge { .. }, .. } {
+                    fail .RangeIgnored { status: if status == 0 { 200 } else { status } }
+                }
+                if status == 200 && range is .Some(_) {
+                    fail .RangeIgnored { status: 200 }
+                }
+                fail .ClientFailed { status, detail: http.ClientError.describe(err) }
+            }
+        }
+        bump(state.fetched, response.body.len())
+        let status = response.status.to_u64()
+        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+            if hops >= 5 {
+                fail .TooManyRedirects
+            }
+            let location = response.header("location") ?? ""
+            if location.len() == 0 {
+                fail .BadResponse { what: 2 }
+            }
+            let next = resolve_location(url, location)
+            state.url.with { mut u => u.clear() }
+            state.url.with { mut u => u.push(next) }
+            continue(next, hops + 1)
+        }
+        break move response
+    }
+    move outcome
+}
+
+priv fn http_probe_size(state: HttpState) -> u64 needs { http.Client } fails { SourceError } {
+    let cached = read_counter(state.total)
+    if cached != 18446744073709551615 {
+        return cached
+    }
+    let head = http_request(state, http.Method.Head, .None, 0)?
+    let head_status = head.status.to_u64()
+    if head_status == 200 {
+        if head.header("content-length") is .Some(value) {
+            if parse_u64_text(value) is .Some(total) {
+                state.total.store(total, std.sync.Ordering.SeqCst)
+                return total
+            }
+        }
+    }
+    if head_status != 405 && head_status != 403 && head_status != 200 {
+        fail .HttpStatus { status: head_status }
+    }
+    // HEAD refused or length omitted: GET Range bytes=0-0, parse Content-Range.
+    let probe = http_request(state, http.Method.Get, .Some((0, 0)), 1)?
+    let probe_status = probe.status.to_u64()
+    if probe_status == 206 {
+        if probe.header("content-range") is .Some(value) {
+            if content_range_total(value) is .Some(total) {
+                state.total.store(total, std.sync.Ordering.SeqCst)
+                return total
+            }
+        }
+        fail .BadResponse { what: 3 }
+    }
+    if probe_status == 200 {
+        // Server ignored Range. Only tolerable for small files, and the
+        // body cap already stopped a large download at 1 byte.
+        fail .RangeIgnored { status: 200 }
+    }
+    fail .HttpStatus { status: probe_status }
+}
+
+priv fn drop_http_state(move state: HttpState) {
+    let _ = std.sync.Mutex.into_inner(move state.url)
+}
+
+priv fn make_http_state(move url: str) -> HttpState {
+    HttpState {
+        url: std.sync.Mutex.new(move url),
+        total: std.sync.Atomic.new(18446744073709551615),
+        requests: std.sync.Atomic.new(0),
+        fetched: std.sync.Atomic.new(0),
+    }
+}
+
+/// HTTP(S) range source via pkg/http. Redirects, HEAD size probe with
+/// Range 0-0 fallback, strict 206 enforcement (200 on a >2 MiB file aborts;
+/// the response-body cap prevents silently downloading the whole APK).
+pub layer ByteRangeSource.HttpRange(move url: str): ByteRangeSource needs { http.Client } {
+    let state: HttpState = make_http_state(move url)
+    defer drop_http_state(move state)
+    fn size() -> u64 fails { SourceError } {
+        http_probe_size(state)?
+    }
+    fn read_range(offset: u64, len: u64) -> std.bytes.Bytes fails { SourceError } {
+        if len == 0 {
+            return std.bytes.Bytes.new()
+        }
+        let total = http_probe_size(state)?
+        if offset >= total || len > total - offset {
+            fail .ShortRead { want: len, got: 0 }
+        }
+        let response = http_request(state, http.Method.Get, .Some((offset, offset + len - 1)), len)?
+        let status = response.status.to_u64()
+        if status == 206 {
+            if response.header("content-range") is .Some(value) {
+                if content_range_start(value) is .Some(start) {
+                    if start != offset {
+                        fail .BadResponse { what: 4 }
+                    }
+                }
+            }
+            if response.body.len() != len {
+                fail .ShortRead { want: len, got: response.body.len() }
+            }
+            return std.bytes.Bytes.from_vec(response.body.clone())
+        }
+        if status == 200 {
+            // Range ignored. Body cap was `len`, so nothing large was
+            // downloaded; refuse unless the whole file is small and this
+            // body actually is the whole file.
+            if total > 2097152 || response.body.len() != total {
+                fail .RangeIgnored { status: 200 }
+            }
+            let out = std.bytes.Bytes.with_capacity(len)
+            out.push_bytes(response.body[offset..offset + len])
+            return move out
+        }
+        fail .HttpStatus { status }
+    }
+    fn stats() -> Stats {
+        Stats { requests: read_counter(state.requests), bytes_fetched: read_counter(state.fetched) }
+    }
+}

@@ -1,0 +1,69 @@
+# brange M2 proof — 2026-12-30T22:56:07Z
+$ blood --version
+blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)
+
+$ cat core/package.blood
+Package {
+    name: "brange_core"
+    version: "0.1.0"
+    caps: []
+}
+
+$ blood check
+ok: check
+
+$ blood test
+query-v2 test scope=workspace
+brange_core.fuzz axml truncated and corrupted never panics (depth 0, Direct) vm
+  pass cases=8
+brange_core.fuzz zip truncated and corrupted never panics (depth 0, Direct) vm
+  pass cases=8
+brange_core.fuzz zip64 truncated never panics (depth 0, Direct) vm
+  pass cases=8
+ok listed=0 picked=18 executed=8 passed=18 failed=0 skipped=0 refused=0 cached=10
+
+$ blood lint
+ok: 0 lint findings
+
+$ grep -rn Unsafe core/src cli/src core/lib.blood
+grep_exit=1 (1 = zero hits)
+
+$ blood build brange.main --release -o /tmp/brange-bin
+ok: built brange.main -> /tmp/brange-bin
+2246024 /tmp/brange-bin
+
+$ brange manifest Djezzy-3.0.11.apk --json
+{"manifest":{"package":"com.djezzy.internet","version_code":40087,"version_name":"3.0.11","min_sdk":24,"target_sdk":36,"debuggable":null,"allow_backup":false,"uses_cleartext_traffic":null,"permissions":["android.permission.INTERNET","android.permission.READ_CONTACTS","android.permission.POST_NOTIFICATIONS","android.permission.ACTIVITY_RECOGNITION","android.permission.CAMERA","android.permission.ACCESS_FINE_LOCATION","android.permission.ACCESS_COARSE_LOCATION","com.google.android.gms.permission.AD_ID","android.permission.RECORD_AUDIO","android.permission.WRITE_EXTERNAL_STORAGE","android.permission.READ_EXTERNAL_STORAGE","android.permission.ACCESS_NETWORK_STATE","android.permission.READ_PHONE_STATE","android.permission.WAKE_LOCK","android.permission.USE_BIOMETRIC","android.permission.USE_FINGERPRINT","android.permission.VIBRATE","com.google.android.c2dm.permission.RECEIVE","com.google.android.finsky.permission.BIND_GET_INSTALL_REFERRER_SERVICE","android.permission.ACCESS_ADSERVICES_ATTRIBUTION","android.permission.ACCESS_ADSERVICES_AD_ID","com.djezzy.internet.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"],"exported_activities":["com.djezzy.internet.MainActivity"],"exported_services":["com.google.android.gms.auth.api.signin.RevocationBoundService"],"exported_receivers":["io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingReceiver","com.google.firebase.iid.FirebaseInstanceIdReceiver","androidx.profileinstaller.ProfileInstallReceiver"],"exported_providers":[]},"stats":{"bytes_fetched":136158,"total_bytes":12777846,"percent":1.0655,"range_requests":4}}
+
+$ brange list Djezzy-3.0.11.apk --glob '*.dex'
+classes.dex	0	8937304	8937304
+classes2.dex	0	208152	208152
+classes3.dex	0	158484	158484
+bytes_fetched=129376 total_bytes=12777846 percent=1.0125 range_requests=2
+
+$ brange extract Djezzy-3.0.11.apk AndroidManifest.xml -o /tmp/brange-extract
+/tmp/brange-extract/AndroidManifest.xml
+bytes_fetched=136158 total_bytes=12777846 percent=1.0655 range_requests=4
+-rw------- 1 root root 35120 Dec 30 23:56 /tmp/brange-extract/AndroidManifest.xml
+
+Loopback range server (302 -> HEAD 405 -> Range 0-0 fallback -> 206):
+{"manifest":{"package":"com.djezzy.internet","version_code":40087,"version_name":"3.0.11","min_sdk":24,"target_sdk":36,"debuggable":null,"allow_backup":false,"uses_cleartext_traffic":null,"permissions":["android.permission.INTERNET","android.permission.READ_CONTACTS","android.permission.POST_NOTIFICATIONS","android.permission.ACTIVITY_RECOGNITION","android.permission.CAMERA","android.permission.ACCESS_FINE_LOCATION","android.permission.ACCESS_COARSE_LOCATION","com.google.android.gms.permission.AD_ID","android.permission.RECORD_AUDIO","android.permission.WRITE_EXTERNAL_STORAGE","android.permission.READ_EXTERNAL_STORAGE","android.permission.ACCESS_NETWORK_STATE","android.permission.READ_PHONE_STATE","android.permission.WAKE_LOCK","android.permission.USE_BIOMETRIC","android.permission.USE_FINGERPRINT","android.permission.VIBRATE","com.google.android.c2dm.permission.RECEIVE","com.google.android.finsky.permission.BIND_GET_INSTALL_REFERRER_SERVICE","android.permission.ACCESS_ADSERVICES_ATTRIBUTION","android.permission.ACCESS_ADSERVICES_AD_ID","com.djezzy.internet.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"],"exported_activities":["com.djezzy.internet.MainActivity"],"exported_services":["com.google.android.gms.auth.api.signin.RevocationBoundService"],"exported_receivers":["io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingReceiver","com.google.firebase.iid.FirebaseInstanceIdReceiver","androidx.profileinstaller.ProfileInstallReceiver"],"exported_providers":[]},"stats":{"bytes_fetched":136159,"total_bytes":12777846,"percent":1.0655,"range_requests":7}}
+exit=0
+server log:
+HEAD /old.apk None
+HEAD /f.apk None
+GET /f.apk bytes=0-0
+GET /f.apk bytes=12712310-12777845
+GET /f.apk bytes=12713984-12777823
+GET /f.apk bytes=0-29
+GET /f.apk bytes=49-6800
+
+Loopback range-ignored server (200 guard):
+error: server ignored Range (HTTP 200); refusing to download the whole file
+exit=1
+HEAD /f.apk None
+GET /f.apk bytes=12712310-12777845
+
+$ brange manifest https://f-droid.org/F-Droid.apk --json  (public HTTPS; VM egress is proxy-only, pkg/http has no proxy support)
+error: http client failure: HEAD https://f-droid.org/F-Droid.apk: tls protocol: Error.Protocol { rule: Rule.BadRecord, at: Phase.ServerHello }
+exit=1

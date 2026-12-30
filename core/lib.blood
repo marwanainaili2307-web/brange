@@ -1,0 +1,5 @@
+namespace brange_core
+
+/// brange_core: pure zero-capability ZIP/ZIP64/AXML/glob core (caps: []).
+/// Byte slices in, structured values out; no Fs/Net in any signature.
+pub const VERSION: str = "0.2.0-m2"

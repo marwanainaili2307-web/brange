@@ -1,0 +1,254 @@
+namespace brange
+
+/// Deterministic mock ByteRangeSource: exact request/byte accounting.
+pub layer ByteRangeSource.Mock(move data: Vec<u8>): ByteRangeSource {
+    let requests: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let fetched: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn size() -> u64 fails { SourceError } {
+        data.len()
+    }
+    fn read_range(offset: u64, len: u64) -> std.bytes.Bytes fails { SourceError } {
+        bump(requests, 1)
+        if offset > data.len() || len > data.len() - offset {
+            fail .ShortRead { want: len, got: 0 }
+        }
+        bump(fetched, len)
+        let out = std.bytes.Bytes.with_capacity(len)
+        out.push_bytes(data[offset..offset + len])
+        move out
+    }
+    fn stats() -> Stats {
+        Stats { requests: read_counter(requests), bytes_fetched: read_counter(fetched) }
+    }
+}
+
+priv fn put16(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u16_le(v.to_u16())
+}
+
+priv fn put32(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u32_le(v.to_u32())
+}
+
+priv fn put64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v)
+}
+
+/// One stored entry "a.txt" = "hello-brange", optional ZIP64 + huge comment
+/// (pushes the ZIP64 record outside a 64 KiB tail, forcing NeedRange).
+priv fn build_archive(zip64: bool, comment_len: u64, bad_crc: bool) -> Vec<u8> {
+    let plain = std.bytes.of_str("hello-brange")
+    let crc = std.hash.crc32(plain).to_u64() ^ if bad_crc { 1 } else { 0 }
+    let out = std.bytes.Bytes.new()
+    put32(mut out, 67324752)
+    put16(mut out, 45)
+    put16(mut out, 2048)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put32(mut out, crc)
+    put32(mut out, if zip64 { 4294967295 } else { plain.len() })
+    put32(mut out, if zip64 { 4294967295 } else { plain.len() })
+    put16(mut out, 5)
+    put16(mut out, if zip64 { 20 } else { 0 })
+    out.push_str("a.txt")
+    if zip64 {
+        put16(mut out, 1)
+        put16(mut out, 16)
+        put64(mut out, plain.len())
+        put64(mut out, plain.len())
+    }
+    out.push_bytes(plain)
+    let cd_at = out.len()
+    put32(mut out, 33639248)
+    put16(mut out, 45)
+    put16(mut out, 45)
+    put16(mut out, 2048)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put32(mut out, crc)
+    put32(mut out, if zip64 { 4294967295 } else { plain.len() })
+    put32(mut out, if zip64 { 4294967295 } else { plain.len() })
+    put16(mut out, 5)
+    put16(mut out, if zip64 { 28 } else { 0 })
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put32(mut out, 0)
+    put32(mut out, if zip64 { 4294967295 } else { 0 })
+    out.push_str("a.txt")
+    if zip64 {
+        put16(mut out, 1)
+        put16(mut out, 24)
+        put64(mut out, plain.len())
+        put64(mut out, plain.len())
+        put64(mut out, 0)
+    }
+    let cd_size = out.len() - cd_at
+    if zip64 {
+        let rec_at = out.len()
+        put32(mut out, 101075792)
+        put64(mut out, 44)
+        put16(mut out, 45)
+        put16(mut out, 45)
+        put32(mut out, 0)
+        put32(mut out, 0)
+        put64(mut out, 1)
+        put64(mut out, 1)
+        put64(mut out, cd_size)
+        put64(mut out, cd_at)
+        put32(mut out, 117853008)
+        put32(mut out, 0)
+        put64(mut out, rec_at)
+        put32(mut out, 1)
+    }
+    put32(mut out, 101010256)
+    put16(mut out, 0)
+    put16(mut out, 0)
+    put16(mut out, if zip64 { 65535 } else { 1 })
+    put16(mut out, if zip64 { 65535 } else { 1 })
+    put32(mut out, if zip64 { 4294967295 } else { cd_size })
+    put32(mut out, if zip64 { 4294967295 } else { cd_at })
+    put16(mut out, comment_len)
+    loop (i: u64 = 0) {
+        if i >= comment_len {
+            break
+        }
+        out.push_byte(120)
+        continue(i + 1)
+    }
+    out.into_vec()
+}
+
+test "mock exact range count and byte budget" {
+    let data = build_archive(false, 0, false)
+    let total = data.len()
+    provide { ByteRangeSource.Mock(move data) } {
+        let archive = fetch_archive()?
+        assert archive.entries.len() == 1
+        let stats1 = ByteRangeSource.stats()
+        assert stats1.requests == 2
+        // tail = whole small file, then central directory (51 bytes)
+        assert stats1.bytes_fetched == total + 51
+        let body = fetch_entry_bytes(archive.entries[0], 1048576)?
+        assert std.text.from_utf8_lossy(body) == "hello-brange"
+        let stats2 = ByteRangeSource.stats()
+        assert stats2.requests == 4
+        assert stats2.bytes_fetched == total + 51 + 30 + 12
+    }
+}
+
+test "mock zip64 NeedRange second fetch is exactly the 56-byte record" {
+    let data = build_archive(true, 65470, false)
+    provide { ByteRangeSource.Mock(move data) } {
+        let archive = fetch_archive()?
+        assert archive.eocd.zip64
+        assert archive.entries.len() == 1
+        assert archive.entries[0].name == "a.txt"
+        let stats = ByteRangeSource.stats()
+        assert stats.requests == 3
+        // 64 KiB tail + 56-byte ZIP64 record + 79-byte central directory
+        assert stats.bytes_fetched == 65536 + 56 + 79
+    }
+}
+
+test "mock crc mismatch fails entry fetch" {
+    let data = build_archive(false, 0, true)
+    provide { ByteRangeSource.Mock(move data) } {
+        let archive = fetch_archive()?
+        let body: Option<Vec<u8>> = try fetch_entry_bytes(archive.entries[0], 1048576)
+        assert body == .None
+    }
+}
+
+test "zip-slip paths rejected" {
+    assert safe_extract_path("out", "AndroidManifest.xml") == .Some("out/AndroidManifest.xml")
+    assert safe_extract_path("out", "res/layout/main.xml") == .Some("out/res/layout/main.xml")
+    assert safe_extract_path("out", "../evil") == .None
+    assert safe_extract_path("out", "a/../../evil") == .None
+    assert safe_extract_path("out", "/etc/passwd") == .None
+    assert safe_extract_path("out", "C:\\evil") == .None
+    assert safe_extract_path("out", "a\\b") == .None
+    assert safe_extract_path("out", "") == .None
+    assert safe_extract_path("out", "a//b") == .None
+    assert safe_extract_path("out", "./a") == .None
+}
+
+priv fn stub_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    for pair in pairs {
+        headers.append(pair.0, pair.1)?
+    }
+    move headers
+}
+
+priv fn stub_config(move routes: Vec<http.StubRoute>) -> http.ClientStubConfig {
+    http.ClientStubConfig { routes, chunk_size: 0, default_reply: .None }
+}
+
+test "http redirect re-sends request and size probe follows" {
+    let config = stub_config(move [
+        http.StubRoute.ok(http.Method.Head, http.StubMatch.Exact { path: "/old.apk" }, 302, stub_headers([("location", "/new.apk")])?, []),
+        http.StubRoute.ok(http.Method.Head, http.StubMatch.Exact { path: "/new.apk" }, 200, stub_headers([("content-length", "1000"), ("accept-ranges", "bytes")])?, []),
+    ])
+    provide { http.Client.Stub(move config), ByteRangeSource.HttpRange("https://example.test/old.apk") } {
+        assert ByteRangeSource.size()? == 1000
+        let stats = ByteRangeSource.stats()
+        assert stats.requests == 2
+        assert stats.bytes_fetched == 0
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "http HEAD 405 falls back to Range 0-0 Content-Range" {
+    let config = stub_config(move [
+        http.StubRoute.ok(http.Method.Head, http.StubMatch.Exact { path: "/f.apk" }, 405, stub_headers([])?, []),
+        http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/f.apk" }, 206, stub_headers([("content-range", "bytes 0-0/5000")])?, [65]),
+    ])
+    provide { http.Client.Stub(move config), ByteRangeSource.HttpRange("https://example.test/f.apk") } {
+        assert ByteRangeSource.size()? == 5000
+        let stats = ByteRangeSource.stats()
+        assert stats.requests == 2
+        assert stats.bytes_fetched == 1
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[1].headers.get("range") == .Some("bytes=0-0")
+    }
+}
+
+test "http 206 range read exact bytes" {
+    let config = stub_config(move [
+        http.StubRoute.ok(http.Method.Head, http.StubMatch.Exact { path: "/f.apk" }, 200, stub_headers([("content-length", "5000"), ("accept-ranges", "bytes")])?, []),
+        http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/f.apk" }, 206, stub_headers([("content-range", "bytes 10-13/5000")])?, std.bytes.of_str("abcd")),
+    ])
+    provide { http.Client.Stub(move config), ByteRangeSource.HttpRange("https://example.test/f.apk") } {
+        let body = ByteRangeSource.read_range(10, 4)?
+        assert body.to_str()? == "abcd"
+        let stats = ByteRangeSource.stats()
+        assert stats.requests == 2
+        assert stats.bytes_fetched == 4
+    }
+}
+
+test "http 200 range-ignored guard aborts on large file" {
+    let config = stub_config(move [
+        http.StubRoute.ok(http.Method.Head, http.StubMatch.Exact { path: "/big.apk" }, 200, stub_headers([("content-length", "5000000")])?, []),
+        http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/big.apk" }, 200, stub_headers([("content-length", "5000000")])?, [120]),
+    ])
+    provide { http.Client.Stub(move config), ByteRangeSource.HttpRange("https://example.test/big.apk") } {
+        let body: Option<std.bytes.Bytes> = try ByteRangeSource.read_range(0, 4)
+        assert body.is_none()
+    }
+}
+
+test "mock max-comment zip64 retries with wider tail" {
+    let data = build_archive(true, 65535, false)
+    let total = data.len()
+    provide { ByteRangeSource.Mock(move data) } {
+        let archive = fetch_archive()?
+        assert archive.entries.len() == 1
+        let stats = ByteRangeSource.stats()
+        assert stats.requests == 3
+        assert stats.bytes_fetched == 65536 + total + 79
+    }
+}

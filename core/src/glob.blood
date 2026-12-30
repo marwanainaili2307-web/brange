@@ -1,4 +1,4 @@
-namespace brange
+namespace brange_core
 
 /// Exact-or-glob name matching, porting range_apk.py v2 semantics:
 /// a pattern with no glob metacharacters matches only the identical name

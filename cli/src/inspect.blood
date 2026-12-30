@@ -1,0 +1,205 @@
+namespace brange
+
+/// Archive workflow over ByteRangeSource: tail -> (ZIP64 record) -> central
+/// directory -> entry header + payload. Nothing else is fetched.
+pub struct ArchiveInfo {
+    pub entries: Vec<brange_core.Entry>,
+    pub eocd: brange_core.Eocd,
+    pub total: u64,
+}
+
+pub fn fetch_archive() -> ArchiveInfo needs { ByteRangeSource } fails { SourceError, brange_core.Error } {
+    let total = ByteRangeSource.size()?
+    let tail_len = if total < 65536 { total } else { 65536 }
+    let tail = ByteRangeSource.read_range(total - tail_len, tail_len)?
+    let eocd = try {
+        brange_core.parse_eocd(tail, total)?
+    } catch {
+        brange_core.Error.NeedRange { offset, len } => {
+            let record = ByteRangeSource.read_range(offset, len)?
+            brange_core.parse_zip64_record(record, total)?
+        }
+        brange_core.Error.BadMagic { .. } | brange_core.Error.Truncated { .. } => {
+            // EOCD comment can push the record itself before a 64 KiB tail
+            // (max comment 65535): one wider tail fetch, then give up.
+            if tail_len >= total {
+                fail brange_core.Error.BadMagic { at: 0 }
+            }
+            let wide_len = if total < 262144 { total } else { 262144 }
+            let wide = ByteRangeSource.read_range(total - wide_len, wide_len)?
+            try {
+                brange_core.parse_eocd(wide, total)?
+            } catch {
+                brange_core.Error.NeedRange { offset, len } => {
+                    let record = ByteRangeSource.read_range(offset, len)?
+                    brange_core.parse_zip64_record(record, total)?
+                }
+                _ => ?
+            }
+        }
+        _ => ?
+    }
+    let cd = ByteRangeSource.read_range(eocd.cd_offset, eocd.cd_size)?
+    let entries = brange_core.parse_central_directory(cd, eocd.entries)?
+    ArchiveInfo { entries, eocd, total }
+}
+
+/// Fetch and decompress one entry (CRC32 verified in brange_core).
+pub fn fetch_entry_bytes(entry: brange_core.Entry, max_out: u64) -> Vec<u8> needs { ByteRangeSource } fails { SourceError, brange_core.Error } {
+    let header = ByteRangeSource.read_range(entry.local_header_offset, 30)?
+    let (start, len) = brange_core.entry_payload_range(header, entry)?
+    let payload = ByteRangeSource.read_range(entry.local_header_offset + start, len)?
+    brange_core.decompress_entry(entry, payload, max_out)?
+}
+
+pub fn fetch_manifest() -> (brange_core.Manifest, Stats, u64) needs { ByteRangeSource } fails { SourceError, brange_core.Error } {
+    let archive = fetch_archive()?
+    let idx = brange_core.find_exact(archive.entries, "AndroidManifest.xml") ?? 18446744073709551615
+    if idx == 18446744073709551615 {
+        fail brange_core.Error.BadMagic { at: 0 }
+    }
+    let axml = fetch_entry_bytes(archive.entries[idx], 67108864)?
+    let manifest = brange_core.parse_manifest(axml)?
+    (manifest, ByteRangeSource.stats(), archive.total)
+}
+
+/// Zip-slip guard: reject absolute paths, drive prefixes, backslashes,
+/// empty/dot/dot-dot components. Returns the joined output path.
+pub fn safe_extract_path(dir: str, name: str) -> Option<str> {
+    if name.len() == 0 || name.byte(0) == 47 || name.contains("\\") {
+        return .None
+    }
+    if name.len() >= 2 && name.byte(1) == 58 {
+        return .None
+    }
+    let parts = name.split("/")
+    for part in parts {
+        if part.len() == 0 || part == "." || part == ".." {
+            return .None
+        }
+    }
+    let out = dir.clone()
+    if !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(name)
+    .Some(move out)
+}
+
+pub fn json_escape(text: str) -> str {
+    let out = "\""
+    loop (i: u64 = 0) {
+        if i >= text.len() {
+            break
+        }
+        let c = text.byte(i)
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c < 32 {
+            out.push("\\u00")
+            let hex = "0123456789abcdef"
+            out.push(hex[(c.to_u64() >> 4)..(c.to_u64() >> 4) + 1])
+            out.push(hex[(c.to_u64() & 15)..(c.to_u64() & 15) + 1])
+        } else {
+            out.push(text[i..i + 1])
+        }
+        continue(i + 1)
+    }
+    out.push("\"")
+    move out
+}
+
+pub fn json_str_array(items: Vec<str>) -> str {
+    let out = "["
+    loop (i: u64 = 0) {
+        if i >= items.len() {
+            break
+        }
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(json_escape(items[i]))
+        continue(i + 1)
+    }
+    out.push("]")
+    move out
+}
+
+pub fn percent_text(bytes_fetched: u64, total: u64) -> str {
+    if total == 0 {
+        return "0.0000"
+    }
+    let scaled = bytes_fetched * 1000000 / total
+    let out = ""
+    out.push_u64(scaled / 10000)
+    out.push(".")
+    let frac = scaled % 10000
+    if frac < 1000 {
+        out.push("0")
+    }
+    if frac < 100 {
+        out.push("0")
+    }
+    if frac < 10 {
+        out.push("0")
+    }
+    out.push_u64(frac)
+    move out
+}
+
+pub fn stats_json(stats: Stats, total: u64) -> str {
+    "{\"bytes_fetched\":${stats.bytes_fetched},\"total_bytes\":$total,\"percent\":${percent_text(stats.bytes_fetched, total)},\"range_requests\":${stats.requests}}"
+}
+
+priv fn opt_str_json(value: Option<str>) -> str {
+    if value is .Some(v) {
+        json_escape(v)
+    } else {
+        "null"
+    }
+}
+
+priv fn opt_u64_json(value: Option<u64>) -> str {
+    if value is .Some(v) {
+        let out = ""
+        out.push_u64(v)
+        move out
+    } else {
+        "null"
+    }
+}
+
+priv fn opt_bool_json(value: Option<bool>) -> str {
+    if value is .Some(v) {
+        if v { "true" } else { "false" }
+    } else {
+        "null"
+    }
+}
+
+pub fn manifest_json(manifest: brange_core.Manifest, stats: Stats, total: u64) -> str {
+    let out = "{\"manifest\":{"
+    out.push("\"package\":${opt_str_json(manifest.package)},")
+    out.push("\"version_code\":${opt_u64_json(manifest.version_code)},")
+    out.push("\"version_name\":${opt_str_json(manifest.version_name)},")
+    out.push("\"min_sdk\":${opt_u64_json(manifest.min_sdk)},")
+    out.push("\"target_sdk\":${opt_u64_json(manifest.target_sdk)},")
+    out.push("\"debuggable\":${opt_bool_json(manifest.debuggable)},")
+    out.push("\"allow_backup\":${opt_bool_json(manifest.allow_backup)},")
+    out.push("\"uses_cleartext_traffic\":${opt_bool_json(manifest.uses_cleartext_traffic)},")
+    out.push("\"permissions\":${json_str_array(manifest.permissions)},")
+    out.push("\"exported_activities\":${json_str_array(manifest.exported_activities)},")
+    out.push("\"exported_services\":${json_str_array(manifest.exported_services)},")
+    out.push("\"exported_receivers\":${json_str_array(manifest.exported_receivers)},")
+    out.push("\"exported_providers\":${json_str_array(manifest.exported_providers)}")
+    out.push("},\"stats\":${stats_json(stats, total)}}")
+    move out
+}

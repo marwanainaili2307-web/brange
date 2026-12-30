@@ -1,0 +1,199 @@
+namespace brange
+
+/// brange CLI: list / manifest / extract over a local file or HTTP(S) URL,
+/// fetching only the ZIP tail, central directory, and requested entries.
+@derive(cli.Command)
+pub struct ListCmd {
+    @cli.Command(positional: true, help: "APK/ZIP file path or http(s) URL")
+    target: str,
+    @cli.Command(long: "glob", help: "Only entries matching this exact-or-glob pattern")
+    glob: Option<str>,
+    @cli.Command(long: "json", help: "JSON output")
+    json: bool,
+}
+
+@derive(cli.Command)
+pub struct ManifestCmd {
+    @cli.Command(positional: true, help: "APK file path or http(s) URL")
+    target: str,
+    @cli.Command(long: "json", help: "JSON output")
+    json: bool,
+}
+
+@derive(cli.Command)
+pub struct ExtractCmd {
+    @cli.Command(positional: true, help: "APK/ZIP file path or http(s) URL")
+    target: str,
+    @cli.Command(positional: true, help: "Exact entry name or glob pattern")
+    pattern: str,
+    @cli.Command(short: "o", long: "out", help: "Output directory", default: ".")
+    out: str,
+}
+
+@derive(cli.Command)
+pub enum Cmd {
+    List(ListCmd),
+    Manifest(ManifestCmd),
+    Extract(ExtractCmd),
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn run_list(cmd: ListCmd) -> u8 needs { ByteRangeSource, std.sys.Stdio } fails { SourceError, brange_core.Error, std.sys.IoError } {
+    let archive = fetch_archive()?
+    let stats = ByteRangeSource.stats()
+    if cmd.json {
+        let out = "{\"entries\":["
+        let first = true
+        for entry in archive.entries {
+            let keep = if cmd.glob is .Some(pattern) {
+                brange_core.name_matches(pattern, entry.name)
+            } else {
+                true
+            }
+            if keep {
+                if !first {
+                    out.push(",")
+                }
+                first = false
+                out.push("{\"name\":${json_escape(entry.name)},\"method\":${entry.method},\"compressed_size\":${entry.compressed_size},\"uncompressed_size\":${entry.uncompressed_size},\"crc32\":${entry.crc32}}")
+            }
+        }
+        out.push("],\"stats\":${stats_json(stats, archive.total)}}")
+        write_line(out)?
+    } else {
+        for entry in archive.entries {
+            let keep = if cmd.glob is .Some(pattern) {
+                brange_core.name_matches(pattern, entry.name)
+            } else {
+                true
+            }
+            if keep {
+                write_line("${entry.name}\t${entry.method}\t${entry.compressed_size}\t${entry.uncompressed_size}")?
+            }
+        }
+        std.sys.Stdio.eprintln("bytes_fetched=${stats.bytes_fetched} total_bytes=${archive.total} percent=${percent_text(stats.bytes_fetched, archive.total)} range_requests=${stats.requests}")
+    }
+    0
+}
+
+priv fn opt_text(value: Option<str>) -> str {
+    if value is .Some(v) {
+        v.clone()
+    } else {
+        "-"
+    }
+}
+
+priv fn run_manifest(cmd: ManifestCmd) -> u8 needs { ByteRangeSource, std.sys.Stdio } fails { SourceError, brange_core.Error, std.sys.IoError } {
+    let (manifest, stats, total) = fetch_manifest()?
+    if cmd.json {
+        write_line(manifest_json(manifest, stats, total))?
+    } else {
+        write_line("package=${opt_text(manifest.package)}")?
+        write_line("version_name=${opt_text(manifest.version_name)}")?
+        write_line("permissions=${std.text.join(manifest.permissions, ",")}")?
+        write_line("exported_activities=${std.text.join(manifest.exported_activities, ",")}")?
+        write_line("exported_services=${std.text.join(manifest.exported_services, ",")}")?
+        write_line("exported_receivers=${std.text.join(manifest.exported_receivers, ",")}")?
+        write_line("exported_providers=${std.text.join(manifest.exported_providers, ",")}")?
+        std.sys.Stdio.eprintln("bytes_fetched=${stats.bytes_fetched} total_bytes=$total percent=${percent_text(stats.bytes_fetched, total)} range_requests=${stats.requests}")
+    }
+    0
+}
+
+priv fn run_extract(cmd: ExtractCmd) -> u8 needs { ByteRangeSource, std.sys.Fs, std.sys.Stdio } fails { SourceError, brange_core.Error, std.sys.IoError } {
+    let archive = fetch_archive()?
+    let written: u64 = 0
+    for entry in archive.entries {
+        if brange_core.name_matches(cmd.pattern, entry.name) {
+            let path = safe_extract_path(cmd.out, entry.name) ?? ""
+            if path.len() == 0 {
+                std.sys.Stdio.eprintln("refusing unsafe entry path: ${entry.name}")
+                return 1
+            }
+            let body = fetch_entry_bytes(entry, 268435456)?
+            let parent_opt: Option<str> = try std.path.parent(path)
+            let parent = parent_opt ?? cmd.out
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.Fs.write(path, body)?
+            written += 1
+            write_line(path)?
+        }
+    }
+    if written == 0 {
+        std.sys.Stdio.eprintln("no entry matched: ${cmd.pattern}")
+        return 1
+    }
+    let stats = ByteRangeSource.stats()
+    std.sys.Stdio.eprintln("bytes_fetched=${stats.bytes_fetched} total_bytes=${archive.total} percent=${percent_text(stats.bytes_fetched, archive.total)} range_requests=${stats.requests}")
+    0
+}
+
+priv fn run(move cmd: Cmd) -> u8 needs { ByteRangeSource, std.sys.Fs, std.sys.Stdio } fails { SourceError, brange_core.Error, std.sys.IoError } {
+    match move cmd {
+        .List(c) => run_list(c)?,
+        .Manifest(c) => run_manifest(c)?,
+        .Extract(c) => run_extract(c)?,
+    }
+}
+
+priv fn target_of(cmd: Cmd) -> str {
+    match cmd {
+        .List(c) => c.target.clone(),
+        .Manifest(c) => c.target.clone(),
+        .Extract(c) => c.target.clone(),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let cmd = cli.parse<Cmd>(std.os.args())?
+            let target = target_of(cmd)
+            if target.starts_with("http://") || target.starts_with("https://") {
+                let config = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                provide { http.DnsLookup, tls.Unaudited, http.ClientFetch(config), ByteRangeSource.HttpRange(move target) } {
+                    run(move cmd)?
+                }
+            } else {
+                provide { ByteRangeSource.LocalFile(move target) } {
+                    run(move cmd)?
+                }
+            }
+        } catch {
+            SourceError.RangeIgnored { status } => {
+                std.sys.Stdio.eprintln("error: server ignored Range (HTTP $status); refusing to download the whole file")
+                1
+            }
+            SourceError.HttpStatus { status } => {
+                std.sys.Stdio.eprintln("error: HTTP $status")
+                1
+            }
+            SourceError.TooManyRedirects => {
+                std.sys.Stdio.eprintln("error: too many redirects (max 5)")
+                1
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: io failure")
+                1
+            }
+            SourceError.ClientFailed { detail, .. } => {
+                std.sys.Stdio.eprintln("error: http client failure: $detail")
+                1
+            }
+            SourceError.Io | SourceError.BadResponse { .. } | SourceError.ShortRead { .. } => {
+                std.sys.Stdio.eprintln("error: source failure")
+                1
+            }
+            brange_core.Error.Truncated { .. } | brange_core.Error.BadMagic { .. } | brange_core.Error.Unsupported { .. } | brange_core.Error.TooLarge { .. } | brange_core.Error.BadOffset { .. } | brange_core.Error.BadDeflate | brange_core.Error.SizeMismatch { .. } | brange_core.Error.NeedRange { .. } | brange_core.Error.CrcMismatch { .. } => {
+                std.sys.Stdio.eprintln("error: invalid archive or manifest")
+                1
+            }
+            u => cli.report(u),
+        }
+    }
+}

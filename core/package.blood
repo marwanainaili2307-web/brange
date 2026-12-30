@@ -1,5 +1,5 @@
 Package {
-    name: "brange"
+    name: "brange_core"
     version: "0.1.0"
     caps: []
 }

@@ -1,4 +1,4 @@
-namespace brange
+namespace brange_core
 
 /// M1 pure core: binary AndroidManifest.xml (AXML) parser over a byte slice.
 /// Header, UTF-8/UTF-16 string pools, resource-ID map, namespace and
