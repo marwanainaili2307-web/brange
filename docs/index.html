@@ -24,8 +24,8 @@
   .bar i { display:block; height:100%; background:var(--accent); width:0; }
   section { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px; margin:14px 0; }
   section h2 { margin:0 0 12px; font-size:17px; }
-  dl { display:grid; grid-template-columns:170px 1fr; gap:6px 14px; margin:0; }
-  dt { color:var(--muted); } dd { margin:0; font-family:ui-monospace, monospace; word-break:break-all; }
+  dl { display:grid; grid-template-columns:max-content minmax(0, 1fr); column-gap:16px; row-gap:6px; margin:0; }
+  dt { color:var(--muted); } dd { margin:0; font-family:ui-monospace, monospace; overflow-wrap:anywhere; min-width:0; }
   .flag-bad { color:var(--bad); font-weight:600; } .flag-good { color:var(--good); }
   ul { margin:6px 0; padding-left:18px; font-family:ui-monospace, monospace; font-size:13.5px; overflow-wrap:anywhere; }
   dd, td { overflow-wrap:anywhere; }
@@ -45,7 +45,7 @@
   #error { color:var(--bad); white-space:pre-wrap; }
   footer { color:var(--muted); font-size:13.5px; margin-top:26px; }
   a { color:var(--accent); }
-  @media (max-width:560px) { dl { grid-template-columns:120px 1fr; } h1 { font-size:25px; } }
+  @media (max-width:560px) { h1 { font-size:25px; } }
 </style>
 </head>
 <body>
