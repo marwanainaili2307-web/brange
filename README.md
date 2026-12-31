@@ -10,6 +10,8 @@ Observed on a real 12.8 MB APK (`Djezzy-3.0.11.apk`): manifest summary in
 1 request, 65,536 bytes (0.5128%) — the central directory is sliced out of
 the already-fetched 64 KiB tail.
 
+Observed live over public HTTPS in [CI](https://github.com/marwanainaili2307-web/brange/actions/runs/52858925994): `./brange manifest https://f-droid.org/F-Droid.apk --json` → `org.fdroid.fdroid` 2.0.3, **149,018 of 12,774,751 bytes read (1.1665%) in 4 range requests**.
+
 ## Why a zero-capability core
 
 `core/` (`brange_core`) declares `caps: []` in its `package.blood`, so the
