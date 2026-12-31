@@ -27,7 +27,15 @@
   dl { display:grid; grid-template-columns:170px 1fr; gap:6px 14px; margin:0; }
   dt { color:var(--muted); } dd { margin:0; font-family:ui-monospace, monospace; word-break:break-all; }
   .flag-bad { color:var(--bad); font-weight:600; } .flag-good { color:var(--good); }
-  ul { margin:6px 0; padding-left:18px; font-family:ui-monospace, monospace; font-size:13.5px; }
+  ul { margin:6px 0; padding-left:18px; font-family:ui-monospace, monospace; font-size:13.5px; overflow-wrap:anywhere; }
+  dd, td { overflow-wrap:anywhere; }
+  .table-wrap { overflow-x:auto; max-width:100%; }
+  .head-row { display:flex; align-items:baseline; justify-content:space-between; gap:14px; flex-wrap:wrap; }
+  .gh-link { color:var(--muted); text-decoration:none; font-size:15px; white-space:nowrap; }
+  .gh-link:hover { color:var(--accent); }
+  #sample { margin-top:12px; width:100%; padding:13px; border-radius:11px; border:1px solid var(--line); background:var(--panel); color:var(--text); font-size:15px; cursor:pointer; }
+  #sample strong { color:var(--accent); }
+  #sample span { color:var(--muted); font-size:13px; display:block; margin-top:2px; }
   details { margin-top:10px; } summary { cursor:pointer; color:var(--muted); }
   #search { width:100%; padding:11px 13px; border-radius:9px; border:1px solid var(--line); background:#0d0f13; color:var(--text); font-size:15px; }
   table { width:100%; border-collapse:collapse; font:13px ui-monospace, monospace; margin-top:10px; }
@@ -42,7 +50,7 @@
 </head>
 <body>
 <main>
-  <h1>brange<span class="dot">.</span></h1>
+  <div class="head-row"><h1>brange<span class="dot">.</span></h1><a class="gh-link" href="https://github.com/marwanainaili2307-web/brange" target="_blank" rel="noopener">GitHub ↗</a></div>
   <p class="sub">Drop an APK or ZIP. Your browser reads only the tail, the central
   directory, and <code>AndroidManifest.xml</code> — via <code>File.slice()</code>,
   parsed by a zero-capability Blood core compiled to WebAssembly.
@@ -53,6 +61,7 @@
     <p id="fname">no file yet</p>
     <input id="file" type="file" accept=".apk,.zip" hidden>
   </div>
+  <button id="sample" type="button"><strong>Try 2 MiB sample APK</strong><span>synthetic demo file, generated in your browser — watch it read ~3% and skip the 2 MiB classes.dex</span></button>
   <p id="error"></p>
 
   <div id="result" hidden>
@@ -75,8 +84,8 @@
     <section>
       <h2>Entries</h2>
       <input id="search" type="search" placeholder="Filter entries… (e.g. .dex, res/, lib/)">
-      <table><thead><tr><th>name</th><th class="num">method</th><th class="num">compressed</th><th class="num">size</th></tr></thead>
-      <tbody id="rows"></tbody></table>
+      <div class="table-wrap"><table><thead><tr><th>name</th><th class="num">method</th><th class="num">compressed</th><th class="num">size</th></tr></thead>
+      <tbody id="rows"></tbody></table></div>
       <p id="rows-note" style="color:var(--muted);font-size:13px"></p>
     </section>
   </div>
@@ -202,6 +211,96 @@ function renderRows(q) {
     `<tr><td>${x.name}</td><td class="num">${x.method}</td><td class="num">${x.compressed_size.toLocaleString()}</td><td class="num">${x.uncompressed_size.toLocaleString()}</td></tr>`).join("");
   $("rows-note").textContent = rows.length > 500 ? `showing 500 of ${rows.length.toLocaleString()} matches` : `${rows.length.toLocaleString()} entries`;
 }
+
+// --- Synthetic sample APK, assembled on demand (nothing shipped in git) ---
+const CRC_TABLE = (() => { const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t; })();
+function crc32(bytes) { let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0; }
+function buildSampleAxml() {
+  const strings = ["manifest","package","com.example.brange.demo","versionCode","versionName","1.4.2",
+    "uses-sdk","minSdkVersion","targetSdkVersion","uses-permission","name",
+    "android.permission.INTERNET","android.permission.CAMERA","android.permission.ACCESS_FINE_LOCATION",
+    "android.permission.POST_NOTIFICATIONS","application","debuggable","allowBackup","usesCleartextTraffic",
+    "activity",".MainActivity","exported","service",".SyncService","receiver",".BootReceiver",
+    "android","http://schemas.android.com/apk/res/android"];
+  const idx = s => strings.indexOf(s);
+  const out = [];
+  const u16 = v => out.push(v & 255, (v >>> 8) & 255);
+  const u32 = v => out.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255);
+  const body = [];
+  const b16 = v => body.push(v & 255, (v >>> 8) & 255);
+  const b32 = v => body.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255);
+  // UTF-8 string pool
+  const pool = [], offsets = [];
+  for (const s of strings) { offsets.push(pool.length);
+    pool.push(s.length, s.length, ...[...s].map(c => c.charCodeAt(0)), 0); }
+  while (pool.length % 4) pool.push(0);
+  const stringsStart = 28 + strings.length * 4;
+  b16(1); b16(28); b32(stringsStart + pool.length); b32(strings.length); b32(0); b32(256); b32(stringsStart); b32(0);
+  offsets.forEach(b32); body.push(...pool);
+  // Resource map (name/exported ids)
+  b16(384); b16(8); b32(8 + strings.length * 4);
+  strings.forEach(s => b32(s === "name" ? 16842755 : s === "exported" ? 16842768 : 0));
+  // Start namespace
+  b16(256); b16(16); b32(24); b32(0); b32(0xFFFFFFFF); b32(idx("android")); b32(idx("http://schemas.android.com/apk/res/android"));
+  const elem = (name, attrs) => { b16(258); b16(16); b32(36 + attrs.length * 20); b32(0); b32(0xFFFFFFFF);
+    b32(0xFFFFFFFF); b32(idx(name)); b16(20); b16(20); b16(attrs.length); b16(0); b16(0); b16(0);
+    for (const [an, raw, type, data] of attrs) { b32(0xFFFFFFFF); b32(idx(an));
+      b32(raw === null ? 0xFFFFFFFF : idx(raw)); b16(8); body.push(0, type); b32(data); } };
+  const end = name => { b16(259); b16(16); b32(24); b32(0); b32(0xFFFFFFFF); b32(0xFFFFFFFF); b32(idx(name)); };
+  const S = 3, I = 16, B = 18, T = 0xFFFFFFFF, F = 0;
+  elem("manifest", [["package","com.example.brange.demo",S,idx("com.example.brange.demo")],
+    ["versionCode",null,I,42],["versionName","1.4.2",S,idx("1.4.2")]]);
+  elem("uses-sdk", [["minSdkVersion",null,I,24],["targetSdkVersion",null,I,35]]); end("uses-sdk");
+  for (const perm of strings.slice(11, 15)) { elem("uses-permission", [["name",perm,S,idx(perm)]]); end("uses-permission"); }
+  elem("application", [["debuggable",null,B,T],["allowBackup",null,B,F],["usesCleartextTraffic",null,B,T]]);
+  elem("activity", [["name",".MainActivity",S,idx(".MainActivity")],["exported",null,B,T]]); end("activity");
+  elem("service", [["name",".SyncService",S,idx(".SyncService")],["exported",null,B,T]]); end("service");
+  elem("receiver", [["name",".BootReceiver",S,idx(".BootReceiver")],["exported",null,B,T]]); end("receiver");
+  end("application"); end("manifest");
+  b16(257); b16(16); b32(24); b32(0); b32(0xFFFFFFFF); b32(idx("android")); b32(idx("http://schemas.android.com/apk/res/android"));
+  u16(3); u16(8); u32(8 + body.length);
+  return new Uint8Array([...out, ...body]);
+}
+function buildSampleApkBytes() {
+  const enc = new TextEncoder();
+  const entries = [
+    ["AndroidManifest.xml", buildSampleAxml()],
+    ["classes.dex", new Uint8Array(2 * 1024 * 1024)],
+    ["META-INF/MANIFEST.MF", enc.encode("Manifest-Version: 1.0\r\nCreated-By: brange synthetic sample\r\n\r\n")],
+    ["res/layout/main.xml", enc.encode("<LinearLayout xmlns:android=\"http://schemas.android.com/apk/res/android\"/>\n")],
+  ];
+  const chunks = [], central = [];
+  let offset = 0;
+  const push32 = (arr, v) => arr.push(v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255);
+  const push16 = (arr, v) => arr.push(v & 255, (v >>> 8) & 255);
+  for (const [name, data] of entries) {
+    const nameBytes = enc.encode(name), crc = crc32(data), head = [];
+    push32(head, 0x04034b50); push16(head, 20); push16(head, 0x800); push16(head, 0);
+    push16(head, 0); push16(head, 0x21); push32(head, crc); push32(head, data.length); push32(head, data.length);
+    push16(head, nameBytes.length); push16(head, 0);
+    chunks.push(new Uint8Array(head), nameBytes, data);
+    const cd = [];
+    push32(cd, 0x02014b50); push16(cd, 20); push16(cd, 20); push16(cd, 0x800); push16(cd, 0);
+    push16(cd, 0); push16(cd, 0x21); push32(cd, crc); push32(cd, data.length); push32(cd, data.length);
+    push16(cd, nameBytes.length); push16(cd, 0); push16(cd, 0); push16(cd, 0); push16(cd, 0);
+    push32(cd, 0); push32(cd, offset);
+    central.push(new Uint8Array(cd), nameBytes);
+    offset += head.length + nameBytes.length + data.length;
+  }
+  const cdSize = central.reduce((n, c) => n + c.length, 0), tail = [];
+  push32(tail, 0x06054b50); push16(tail, 0); push16(tail, 0);
+  push16(tail, entries.length); push16(tail, entries.length);
+  push32(tail, cdSize); push32(tail, offset); push16(tail, 0);
+  const all = [...chunks, ...central, new Uint8Array(tail)];
+  const bytes = new Uint8Array(all.reduce((n, c) => n + c.length, 0));
+  let at = 0; for (const c of all) { bytes.set(c, at); at += c.length; }
+  return bytes;
+}
+
 async function handle(file) {
   if (!file) return;
   $("error").textContent = "";
@@ -216,6 +315,11 @@ input.addEventListener("change", () => handle(input.files[0]));
 ["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
 drop.addEventListener("drop", e => handle(e.dataTransfer.files[0]));
 $("search").addEventListener("input", e => renderRows(e.target.value));
+$("sample").addEventListener("click", () => {
+  const blob = new Blob([buildSampleApkBytes()], { type: "application/vnd.android.package-archive" });
+  blob.name = "brange-sample-synthetic.apk";
+  handle(blob);
+});
 </script>
 </body>
 </html>
